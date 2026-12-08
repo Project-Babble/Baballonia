@@ -2406,5 +2406,13 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("VRC_UseNativeEyeTracking_Header", resourceCulture);
             }
         }
+
+        public static string VRC_UseNativeFaceTracking_Header {
+            get { return ResourceManager.GetString("VRC_UseNativeFaceTracking_Header", resourceCulture); }
+        }
+
+        public static string VRC_UseNativeFaceTracking_Description {
+            get { return ResourceManager.GetString("VRC_UseNativeFaceTracking_Description", resourceCulture); }
+        }
     }
 }

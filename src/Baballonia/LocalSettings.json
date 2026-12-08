@@ -1,5 +1,6 @@
 {
   "VRC_UseNativeTracking": false,
+  "VRC_UseNativeFaceTracking": false,
   "SecondsWarningRead": false,
   "ShowOnboardingOnStartup": true,
   "OSCInPort": 8889,

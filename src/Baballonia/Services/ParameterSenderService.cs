@@ -26,6 +26,49 @@ public class ParameterSenderService : BackgroundService
     private readonly ConcurrentQueue<OscMessage> _vrcftQueue = new();
     private readonly ConcurrentQueue<OscMessage> _dfrQueue = new();
 
+    // Native VRChat face tracking (/tracking/face/v1)
+    private const int FaceBlobSize = 102;
+    private readonly byte[] _faceBlob = new byte[FaceBlobSize];
+    private readonly object _faceBlobLock = new();
+    private bool _faceBlobDirty;
+    private bool _sendNativeVrcFaceTracking;
+    private int _blobLogCounter;
+
+    // VRChat Unified Expressions indices (note: Right comes before Left)
+    private const int EyeLookOutRight = 0, EyeLookInRight = 1, EyeLookUpRight = 2, EyeLookDownRight = 3;
+    private const int EyeLookOutLeft = 4, EyeLookInLeft = 5, EyeLookUpLeft = 6, EyeLookDownLeft = 7;
+    private const int EyeClosedRight = 8, EyeClosedLeft = 9;
+
+    private static readonly Dictionary<string, int[]> BabbleToUnified = new()
+    {
+        // 1:1
+        ["CheekPuffRight"] = [32], ["CheekPuffLeft"] = [33],
+        ["CheekSuckRight"] = [34], ["CheekSuckLeft"] = [35],
+        ["JawOpen"] = [36], ["JawRight"] = [37], ["JawLeft"] = [38], ["JawForward"] = [39],
+        ["MouthClose"] = [43],
+        ["MouthUpperUpRight"] = [58], ["MouthUpperUpLeft"] = [59],
+        ["NoseSneerRight"] = [62], ["NoseSneerLeft"] = [63],
+        ["MouthLowerDownRight"] = [64], ["MouthLowerDownLeft"] = [65],
+        ["MouthFrownRight"] = [74], ["MouthFrownLeft"] = [75],
+        ["MouthStretchRight"] = [76], ["MouthStretchLeft"] = [77],
+        ["MouthDimpleRight"] = [78], ["MouthDimpleLeft"] = [79],
+        ["MouthPressRight"] = [82], ["MouthPressLeft"] = [83],
+        ["TongueOut"] = [86], ["TongueUp"] = [87], ["TongueDown"] = [88],
+        ["TongueRight"] = [89], ["TongueLeft"] = [90], ["TongueRoll"] = [91],
+        ["TongueBendDown"] = [92], ["TongueCurlUp"] = [93], ["TongueSquish"] = [94],
+        ["TongueFlat"] = [95], ["TongueTwistRight"] = [96], ["TongueTwistLeft"] = [97],
+
+        // Not 1:1, best guess at the split. Check against the VRCFT-Babble module.
+        ["MouthFunnel"] = [50, 51, 52, 53],
+        ["MouthPucker"] = [54, 55, 56, 57],
+        ["MouthRight"] = [66, 68], ["MouthLeft"] = [67, 69],
+        ["MouthRollUpper"] = [44, 45], ["MouthRollLower"] = [46, 47],
+        ["MouthShrugUpper"] = [80], ["MouthShrugLower"] = [81],
+        ["MouthSmileRight"] = [70, 72], ["MouthSmileLeft"] = [71, 73],
+    };
+
+    private static byte ToByte(float v) => (byte)Math.Round(Math.Clamp(v, 0f, 1f) * 255f);
+
     // Expression parameter names
     public static readonly Dictionary<string, string> EyeExpressionMap = new()
     {
@@ -106,11 +149,12 @@ public class ParameterSenderService : BackgroundService
         this._calibrationService = calibrationService;
         this._logger = logger;
 
-         processingLoopService.ExpressionChangeEvent += ExpressionUpdateHandler;
+        processingLoopService.ExpressionChangeEvent += ExpressionUpdateHandler;
     }
 
     protected override async Task ExecuteAsync(CancellationToken cancellationToken)
     {
+        _logger.LogInformation("ParameterSenderService: native face blob build active");
         _logger.LogDebug("Starting Parameter Sender Service...");
         _logger.LogDebug("OSC parameter mapping initialized with {EyeCount} eye expressions and {FaceCount} face expressions",
             EyeExpressionMap.Count, FaceExpressionMap.Count);
@@ -122,12 +166,20 @@ public class ParameterSenderService : BackgroundService
                 _prefix = _localSettingsService.ReadSetting<string>("AppSettings_OSCPrefix");
                 _sendNativeVrcEyeTracking = _localSettingsService.ReadSetting<bool>("VRC_UseNativeTracking");
                 _useDfr = _localSettingsService.ReadSetting<bool>("AppSettings_UseDFR");
+                _sendNativeVrcEyeTracking = _localSettingsService.ReadSetting<bool>("VRC_UseNativeTracking");
+                _sendNativeVrcFaceTracking = _localSettingsService.ReadSetting<bool>("VRC_UseNativeFaceTracking");
                 await SendAndClearQueue(cancellationToken);
                 await Task.Delay(10, cancellationToken);
             }
-            catch (Exception)
+            catch (OperationCanceledException)
             {
-                // ignore
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "ParameterSenderService loop error");
+                try { await Task.Delay(1000, cancellationToken); }
+                catch (OperationCanceledException) { break; }
             }
         }
     }
@@ -159,12 +211,46 @@ public class ParameterSenderService : BackgroundService
         if (_useDfr)
             ProcessNativeVrcEyeTracking(expressions, _dfrQueue);
 
+        if (_sendNativeVrcFaceTracking)
+            UpdateEyeBlob(expressions);
+
         if (_sendNativeVrcEyeTracking)
             ProcessNativeVrcEyeTracking(expressions, _vrcftQueue);
     }
 
+    private void UpdateEyeBlob(float[] e)
+    {
+        if (e.Length < 6) return;
+
+        var ls = _calibrationService.GetExpressionSettings("LeftEyeLid");
+        var rs = _calibrationService.GetExpressionSettings("RightEyeLid");
+        var leftOpen  = e[2].Remap(ls.Lower, ls.Upper, ls.Min, ls.Max);
+        var rightOpen = e[5].Remap(rs.Lower, rs.Upper, rs.Min, rs.Max);
+
+        lock (_faceBlobLock)
+        {
+            _faceBlob[EyeClosedLeft]  = ToByte(1f - leftOpen);
+            _faceBlob[EyeClosedRight] = ToByte(1f - rightOpen);
+
+            // Left eye: +X (looking right) is toward the nose = "In"
+            SetGaze(e[0], e[1], EyeLookInLeft, EyeLookOutLeft, EyeLookUpLeft, EyeLookDownLeft);
+            // Right eye: +X is away from the nose = "Out"
+            SetGaze(e[3], e[4], EyeLookOutRight, EyeLookInRight, EyeLookUpRight, EyeLookDownRight);
+
+            _faceBlobDirty = true;
+        }
+    }
+
+    private void SetGaze(float x, float y, int posX, int negX, int posY, int negY)
+    {
+        _faceBlob[posX] = ToByte(x);  _faceBlob[negX] = ToByte(-x);
+        _faceBlob[posY] = ToByte(y);  _faceBlob[negY] = ToByte(-y);
+    }
+
     private void ProcessNativeVrcEyeTracking(float[] expressions, ConcurrentQueue<OscMessage> queue)
     {
+        if (expressions.Length < 6) return;
+
         var leftEyeX = expressions[0];
         var leftEyeY = expressions[1];
         var leftEyeLid = expressions[2];
@@ -199,17 +285,48 @@ public class ParameterSenderService : BackgroundService
             var faceElement = FaceExpressionMap.ElementAt(i);
             var settings = _calibrationService.GetExpressionSettings(faceElement.Key);
 
-            var msg = new OscMessage(_prefix + faceElement.Value,
-                Math.Clamp(
-                    weight.Remap(settings.Lower, settings.Upper, settings.Min, settings.Max),
-                    settings.Min,
-                    settings.Max));
-            _vrcftQueue.Enqueue(msg);
+            var value = Math.Clamp(
+                weight.Remap(settings.Lower, settings.Upper, settings.Min, settings.Max),
+                settings.Min,
+                settings.Max);
+
+            _vrcftQueue.Enqueue(new OscMessage(_prefix + faceElement.Value, value));
+
+            if (_sendNativeVrcFaceTracking && BabbleToUnified.TryGetValue(faceElement.Key, out var targets))
+            {
+                lock (_faceBlobLock)
+                {
+                    foreach (var idx in targets) _faceBlob[idx] = ToByte(value);
+                    _faceBlobDirty = true;
+                }
+            }
         }
     }
 
     private async Task SendAndClearQueue(CancellationToken cancellationToken)
     {
+        if (_sendNativeVrcFaceTracking)
+        {
+            byte[]? frame = null;
+            lock (_faceBlobLock)
+            {
+                if (_faceBlobDirty)
+                {
+                    frame = (byte[])_faceBlob.Clone();
+                    _faceBlobDirty = false;
+                }
+            }
+
+            if (frame != null)
+            {
+                _vrcftQueue.Enqueue(new OscMessage("/tracking/face/v1", frame));
+
+                if (++_blobLogCounter % 100 == 0)
+                    _logger.LogDebug("Sent /tracking/face/v1 frame, closedL={L} closedR={R}",
+                        frame[EyeClosedLeft], frame[EyeClosedRight]);
+            }
+        }
+
         if (!_vrcftQueue.IsEmpty)
         {
             await _vrcftModuleSendService.Send(_vrcftQueue.ToArray(), cancellationToken);

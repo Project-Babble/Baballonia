@@ -17,6 +17,10 @@ public partial class VrcViewModel : ViewModelBase
     private bool _useNativeVrcEyeTracking;
 
     [ObservableProperty]
+    [property: SavedSetting("VRC_UseNativeFaceTracking", false)]
+    private bool _useNativeVrcFaceTracking;
+
+    [ObservableProperty]
     private string? _selectedModuleMode = Resources.Firmware_Mode_Face;
 
     [ObservableProperty]

@@ -17,6 +17,11 @@
               Description="{x:Static assets:Resources.VRC_UseNativeEyeTracking_Description}"
               SettingToggled="{Binding UseNativeVrcEyeTracking, Mode=TwoWay}" />
 
+            <controls:SettingsToggle
+              Title="{x:Static assets:Resources.VRC_UseNativeFaceTracking_Header}"
+              Description="{x:Static assets:Resources.VRC_UseNativeFaceTracking_Description}"
+              SettingToggled="{Binding UseNativeVrcFaceTracking, Mode=TwoWay}" />
+
             <controls:SettingsBlock
               Title="{x:Static assets:Resources.VRC_ModuleMode_Header}"
               Description="{x:Static assets:Resources.VRC_ModuleMode_Description}">
