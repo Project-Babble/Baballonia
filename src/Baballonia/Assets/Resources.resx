@@ -493,25 +493,25 @@
     <value>Minimum frequency cutoff</value>
   </data>
   <data name="Settings_Filter_MinFreq_Description" xml:space="preserve">
-    <value>Controls how much smoothing is applied to slow movements</value>
+    <value>Smoothing for slow movements. Lower = steadier but more delayed tracking; higher = more responsive but more jitter. If tracking feels laggy, raise this first.</value>
   </data>
   <data name="Settings_Filter_Template_Placeholder" xml:space="preserve">
     <value>Select from a template</value>
   </data>
   <data name="Settings_Filter_Template_Low" xml:space="preserve">
-    <value>Low ({0})</value>
+    <value>Smooth ({0})</value>
   </data>
   <data name="Settings_Filter_Template_Medium" xml:space="preserve">
-    <value>Medium ({0})</value>
+    <value>Balanced ({0})</value>
   </data>
   <data name="Settings_Filter_Template_High" xml:space="preserve">
-    <value>High ({0})</value>
+    <value>Responsive ({0})</value>
   </data>
   <data name="Settings_Filter_Speed_Label" xml:space="preserve">
     <value>Speed coefficient</value>
   </data>
   <data name="Settings_Filter_Speed_Description" xml:space="preserve">
-    <value>Determines how the filter adapts when you move faster</value>
+    <value>How quickly smoothing backs off during fast movements. Higher = less delay on quick expressions.</value>
   </data>
   <data name="Settings_GPU_Header" xml:space="preserve">
     <value>Use GPU acceleration</value>

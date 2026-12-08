@@ -1643,7 +1643,7 @@ namespace Baballonia.Assets {
         }
         
         /// <summary>
-        ///   Looks up a localized string similar to Controls how much smoothing is applied to slow movements.
+        ///   Looks up a localized string similar to Smoothing for slow movements. Lower = steadier but more delayed tracking; higher = more responsive but more jitter. If tracking feels laggy, raise this first..
         /// </summary>
         public static string Settings_Filter_MinFreq_Description {
             get {
@@ -1661,7 +1661,7 @@ namespace Baballonia.Assets {
         }
         
         /// <summary>
-        ///   Looks up a localized string similar to Determines how the filter adapts when you move faster.
+        ///   Looks up a localized string similar to How quickly smoothing backs off during fast movements. Higher = less delay on quick expressions..
         /// </summary>
         public static string Settings_Filter_Speed_Description {
             get {
@@ -1679,7 +1679,7 @@ namespace Baballonia.Assets {
         }
         
         /// <summary>
-        ///   Looks up a localized string similar to High ({0}).
+        ///   Looks up a localized string similar to Responsive ({0}).
         /// </summary>
         public static string Settings_Filter_Template_High {
             get {
@@ -1688,7 +1688,7 @@ namespace Baballonia.Assets {
         }
         
         /// <summary>
-        ///   Looks up a localized string similar to Low ({0}).
+        ///   Looks up a localized string similar to Smooth ({0}).
         /// </summary>
         public static string Settings_Filter_Template_Low {
             get {
@@ -1697,7 +1697,7 @@ namespace Baballonia.Assets {
         }
         
         /// <summary>
-        ///   Looks up a localized string similar to Medium ({0}).
+        ///   Looks up a localized string similar to Balanced ({0}).
         /// </summary>
         public static string Settings_Filter_Template_Medium {
             get {
