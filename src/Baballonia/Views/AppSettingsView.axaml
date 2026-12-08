@@ -237,7 +237,7 @@
               Grid.Column="0"
               Margin="0,8">
             <TextBlock FontWeight="Bold" Text="{x:Static assets:Resources.Settings_Filter_MinFreq_Label}" />
-            <TextBlock Text="{x:Static assets:Resources.Settings_Filter_MinFreq_Description}" />
+            <TextBlock MaxWidth="420" TextWrapping="Wrap" Text="{x:Static assets:Resources.Settings_Filter_MinFreq_Description}" />
           </StackPanel>
           <StackPanel
               Grid.Row="0"
@@ -295,7 +295,7 @@
               Grid.Column="0"
               Margin="0,8">
             <TextBlock FontWeight="Bold" Text="{x:Static assets:Resources.Settings_Filter_Speed_Label}" />
-            <TextBlock Text="{x:Static assets:Resources.Settings_Filter_Speed_Description}" />
+            <TextBlock MaxWidth="420" TextWrapping="Wrap" Text="{x:Static assets:Resources.Settings_Filter_Speed_Description}" />
           </StackPanel>
           <StackPanel
               Grid.Row="1"
