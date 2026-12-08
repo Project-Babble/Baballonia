@@ -393,6 +393,12 @@
   <data name="VRC_UseNativeEyeTracking_Description" xml:space="preserve">
     <value>Brings eye tracking to avatars that do not have VRCFaceTracking</value>
   </data>
+  <data name="VRC_UseNativeFaceTracking_Header" xml:space="preserve">
+    <value>Use Native VRC Face Tracking</value>
+  </data>
+  <data name="VRC_UseNativeFaceTracking_Description" xml:space="preserve">
+    <value>Sends VRChat's native face tracking (separate eye blink, works without VRCFaceTracking on supported avatars)</value>
+  </data>
   <data name="VRC_ModuleMode_Header" xml:space="preserve">
     <value>Set VRCFT module mode</value>
   </data>
