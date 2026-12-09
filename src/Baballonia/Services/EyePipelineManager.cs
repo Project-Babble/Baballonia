@@ -65,6 +65,19 @@ public class EyePipelineManager
         var eyeModelPath = Path.Combine(AppContext.BaseDirectory, eyeModelName);
 
         if (File.Exists(eyeModelPath)) return _inferenceFactory.Create(eyeModelPath);
+
+        // Older versions saved the picker's URI-escaped path (e.g. "John%20Smith"). Recover those settings.
+        if (eyeModelName.Contains('%'))
+        {
+            var unescapedPath = Path.Combine(AppContext.BaseDirectory, Uri.UnescapeDataString(eyeModelName));
+            if (File.Exists(unescapedPath))
+            {
+                _logger.LogInformation("Recovered URI-escaped eye model path {}", unescapedPath);
+                _localSettings.SaveSetting("EyeHome_EyeModel", unescapedPath);
+                return _inferenceFactory.Create(unescapedPath);
+            }
+        }
+
         _logger.LogError("{} Does not exists, Loading default...", eyeModelPath);
 
         eyeModelName = defaultEyeModelName;

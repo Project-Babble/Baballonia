@@ -33,9 +33,13 @@ public partial class FirmwareView : ViewBase
         if (file.Count == 0) return;
         if (DataContext is not FirmwareViewModel vm) return;
 
+        // Path.AbsolutePath is URI-escaped (spaces -> %20, non-ASCII -> %XX), so use the real local path
+        var firmwarePath = file[0].TryGetLocalPath();
+        if (firmwarePath is null) return;
+
         if (vm.AvailableFirmwareTypes.Contains(file[0].Name)) return;
         vm.AvailableFirmwareTypes.Add(file[0].Name);
         vm.SelectedFirmwareIndex = vm.AvailableFirmwareTypes.IndexOf(file[0].Name);
-        vm.CustomFirmwarePath = file[0].Path.AbsolutePath;
+        vm.CustomFirmwarePath = firmwarePath;
     }
 }
