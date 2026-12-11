@@ -621,6 +621,15 @@
   <data name="Aero_Overlay_CleanupFailed" xml:space="preserve">
     <value>Failed to stop/cleanup overlay!</value>
   </data>
+  <data name="Aero_Overlay_ConnectTimeout" xml:space="preserve">
+    <value>The calibration overlay did not connect. Make sure SteamVR (or your OpenXR runtime) is running and try again.</value>
+  </data>
+  <data name="Aero_Overlay_Exited" xml:space="preserve">
+    <value>The calibration overlay closed before calibration finished.</value>
+  </data>
+  <data name="Aero_Calibration_StepTimeout" xml:space="preserve">
+    <value>Calibration stopped: the overlay did not respond during the "{0}" step.</value>
+  </data>
   <data name="Calibration_Instructions_Line1" xml:space="preserve">
     <value>The below sliders are used to calibrate the</value>
   </data>

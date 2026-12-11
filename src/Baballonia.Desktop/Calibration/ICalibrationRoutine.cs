@@ -21,11 +21,29 @@ public interface ICalibrationStep
     Task ExecuteAsync(OverlayMessageDispatcher dispatcher, CancellationToken ct);
 }
 
+internal static class RoutineWait
+{
+    // Extra time on top of a routine's nominal length before the overlay is considered unresponsive.
+    private static readonly TimeSpan Grace = TimeSpan.FromSeconds(60);
+
+    public static async Task WaitAsync(Task routineFinished, string name, TimeSpan expected, CancellationToken ct)
+    {
+        try
+        {
+            await routineFinished.WaitAsync(expected + Grace, ct);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException(string.Format(Assets.Resources.Aero_Calibration_StepTimeout, name));
+        }
+    }
+}
+
 public sealed class BaseTutorialStep(string name, TimeSpan time) : PacketHandlerAdapter, ICalibrationStep
 {
     public string Name { get; } = name;
     public TimeSpan TimeToRun { get; } = time;
-    private TaskCompletionSource Token = new();
+    private readonly TaskCompletionSource Token = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public BaseTutorialStep(string name) : this(name, TimeSpan.FromSeconds(30))
     {
@@ -34,21 +52,20 @@ public sealed class BaseTutorialStep(string name, TimeSpan time) : PacketHandler
     public async Task ExecuteAsync(OverlayMessageDispatcher dispatcher, CancellationToken ct)
     {
         dispatcher.RegisterHandler(this);
-
-        dispatcher.Dispatch(new RunVariableLenghtRoutinePacket(Name, TimeToRun));
-        await WaitForRoutineFinishAsync(ct);
-
-        dispatcher.UnRegisterHandler(this);
-    }
-
-    private async Task WaitForRoutineFinishAsync(CancellationToken ct)
-    {
-        await Token.Task.WaitAsync(ct);
+        try
+        {
+            dispatcher.Dispatch(new RunVariableLenghtRoutinePacket(Name, TimeToRun));
+            await RoutineWait.WaitAsync(Token.Task, Name, TimeToRun, ct);
+        }
+        finally
+        {
+            dispatcher.UnRegisterHandler(this);
+        }
     }
 
     public override void OnRoutineFinishedPacket(RoutineFinishedPacket packet)
     {
-        Token.SetResult();
+        Token.TrySetResult();
     }
 }
 
@@ -59,7 +76,7 @@ public abstract class PositionalAwareCaptureStep(string name, uint flags, TimeSp
     public uint Flags { get; } = flags;
 
     protected PositionalBinCollector PositionalBinCollector = new(flags);
-    protected TaskCompletionSource Token = new();
+    protected TaskCompletionSource Token = new(TaskCreationOptions.RunContinuationsAsynchronously);
     protected bool ShouldCollect = false;
     protected TimeSpan TimeToTun = time;
 
@@ -91,19 +108,17 @@ public abstract class PositionalAwareCaptureStep(string name, uint flags, TimeSp
         ShouldCollect = false;
     }
 
-    protected async Task WaitForRoutineFinishAsync(CancellationToken ct)
-    {
-        await Token.Task.WaitAsync(ct);
-    }
+    protected Task WaitForRoutineFinishAsync(CancellationToken ct) =>
+        RoutineWait.WaitAsync(Token.Task, Name, TimeToTun, ct);
 
     public override void OnRoutineFinishedPacket(RoutineFinishedPacket packet)
     {
-        Token.SetResult();
+        Token.TrySetResult();
     }
 
     public void Dispose()
     {
-        Token.SetCanceled();
+        Token.TrySetCanceled();
     }
 }
 
@@ -113,7 +128,7 @@ public abstract class BaseCaptureStep(string name, uint flags, TimeSpan time) : 
     public uint Flags { get; } = flags;
 
     protected BinCollector BinCollector = new(flags);
-    protected TaskCompletionSource Token = new();
+    protected TaskCompletionSource Token = new(TaskCreationOptions.RunContinuationsAsynchronously);
     protected bool ShouldCollect = false;
     protected TimeSpan TimeToTun = time;
 
@@ -143,19 +158,17 @@ public abstract class BaseCaptureStep(string name, uint flags, TimeSpan time) : 
         ShouldCollect = false;
     }
 
-    protected async Task WaitForRoutineFinishAsync(CancellationToken ct)
-    {
-        await Token.Task.WaitAsync(ct);
-    }
+    protected Task WaitForRoutineFinishAsync(CancellationToken ct) =>
+        RoutineWait.WaitAsync(Token.Task, Name, TimeToTun, ct);
 
     public override void OnRoutineFinishedPacket(RoutineFinishedPacket packet)
     {
-        Token.SetResult();
+        Token.TrySetResult();
     }
 
     public void Dispose()
     {
-        Token.SetCanceled();
+        Token.TrySetCanceled();
     }
 }
 
@@ -214,15 +227,18 @@ public class BasePositionalAwareEyeCaptureStep(
 
         eyePipelineEvent.Subscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnNewEyeFrame);
 
-        dispatcher.Dispatch(new RunVariableLenghtRoutinePacket(Name, TimeToTun));
-        StartCollecting();
-        await WaitForRoutineFinishAsync(ct);
-
-        eyePipelineEvent.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnNewEyeFrame);
-        dispatcher.UnRegisterHandler(this);
-
-        if (ct.IsCancellationRequested)
-            return;
+        try
+        {
+            dispatcher.Dispatch(new RunVariableLenghtRoutinePacket(Name, TimeToTun));
+            StartCollecting();
+            await WaitForRoutineFinishAsync(ct);
+        }
+        finally
+        {
+            StopCollecting();
+            eyePipelineEvent.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnNewEyeFrame);
+            dispatcher.UnRegisterHandler(this);
+        }
 
         PositionalBinCollector.WriteBin(Name + ".bin");
     }
@@ -247,15 +263,18 @@ public class BaseEyeCaptureStep(
 
         eyePipelineEvent.Subscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnNewEyeFrame);
 
-        dispatcher.Dispatch(new RunVariableLenghtRoutinePacket(Name, TimeToTun));
-        StartCollecting();
-        await WaitForRoutineFinishAsync(ct);
-
-        eyePipelineEvent.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnNewEyeFrame);
-        dispatcher.UnRegisterHandler(this);
-
-        if (ct.IsCancellationRequested)
-            return;
+        try
+        {
+            dispatcher.Dispatch(new RunVariableLenghtRoutinePacket(Name, TimeToTun));
+            StartCollecting();
+            await WaitForRoutineFinishAsync(ct);
+        }
+        finally
+        {
+            StopCollecting();
+            eyePipelineEvent.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnNewEyeFrame);
+            dispatcher.UnRegisterHandler(this);
+        }
 
         BinCollector.WriteBin(Name + ".bin");
     }
@@ -299,9 +318,14 @@ public class TrainerCalibrationStep(ITrainerService overlayTrainer) : ICalibrati
         overlayTrainer.OnProgress += onProgressHandler;
         overlayTrainer.RunTraining(Path.Combine(Utils.ModelDataDirectory, "user_cal.bin"),
             Path.Combine(Utils.ModelDataDirectory, "tuned_temporal_eye_tracking_latest.onnx"));
-        await overlayTrainer.WaitAsync();
-
-        overlayTrainer.OnProgress -= onProgressHandler;
+        try
+        {
+            await overlayTrainer.WaitAsync().WaitAsync(ct);
+        }
+        finally
+        {
+            overlayTrainer.OnProgress -= onProgressHandler;
+        }
     }
 }
 

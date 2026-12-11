@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Baballonia.Desktop.Calibration;
@@ -37,7 +38,7 @@ public class OverlayProgram : IOverlayProgram
 
     public void Start()
     {
-        _process?.Kill();
+        Stop();
 
         var processName = Path.GetFileNameWithoutExtension(_executablePath);
         foreach (var p in Process.GetProcesses().Where(p => p.ProcessName == processName))
@@ -55,6 +56,11 @@ public class OverlayProgram : IOverlayProgram
             OperatingSystem.IsWindows() && hasSteamVr ? XrMode.OpenVr :
             XrMode.OpenXr;
 
+        // Without a VR runtime the overlay falls back to a desktop debug window. Show it instead of
+        // hiding it, otherwise the user gets no feedback at all while calibration waits on it.
+        if (xrMode == XrMode.Debug)
+            _logger.LogWarning("No VR runtime (SteamVR, Monado, WiVRn) detected; starting calibration overlay in desktop debug mode");
+
         var launchArgs = $"-l {Resources.Godot_Locale}" + xrMode switch
         {
             XrMode.Debug  => " --use-debug",
@@ -66,7 +72,7 @@ public class OverlayProgram : IOverlayProgram
         var startInfo = new ProcessStartInfo
         {
             FileName = _executablePath,
-            WindowStyle = ProcessWindowStyle.Hidden,
+            WindowStyle = xrMode == XrMode.Debug ? ProcessWindowStyle.Normal : ProcessWindowStyle.Hidden,
             CreateNoWindow = true,
             Arguments = launchArgs
         };
@@ -83,18 +89,28 @@ public class OverlayProgram : IOverlayProgram
     private static bool IsProcessRunning(Process[] ps, string name) =>
         ps.Any(p => p.ProcessName.Contains(name, StringComparison.OrdinalIgnoreCase));
 
-    public Task WaitForExitAsync()
+    public Task WaitForExitAsync(CancellationToken ct = default)
     {
         return _process == null ?
             Task.CompletedTask :
-            _process.WaitForExitAsync();
+            _process.WaitForExitAsync(ct);
     }
 
-    public void Dispose()
+    public void Stop()
     {
-        _process?.Kill();
+        try
+        {
+            if (_process is { HasExited: false })
+                _process.Kill(true);
+        }
+        catch (InvalidOperationException)
+        {
+            // Process already exited.
+        }
         _process = null;
     }
+
+    public void Dispose() => Stop();
 
     private enum XrMode
     {

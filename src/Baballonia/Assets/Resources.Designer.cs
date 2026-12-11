@@ -277,6 +277,15 @@ namespace Baballonia.Assets {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to Calibration stopped: the overlay did not respond during the &quot;{0}&quot; step..
+        /// </summary>
+        public static string Aero_Calibration_StepTimeout {
+            get {
+                return ResourceManager.GetString("Aero_Calibration_StepTimeout", resourceCulture);
+            }
+        }
+
+        /// <summary>
         ///   Looks up a localized string similar to Eye tracking calibration successful!.
         /// </summary>
         public static string Aero_Calibration_Success {
@@ -311,7 +320,25 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Aero_Overlay_CleanupFailed", resourceCulture);
             }
         }
-        
+
+        /// <summary>
+        ///   Looks up a localized string similar to The calibration overlay did not connect. Make sure SteamVR (or your OpenXR runtime) is running and try again..
+        /// </summary>
+        public static string Aero_Overlay_ConnectTimeout {
+            get {
+                return ResourceManager.GetString("Aero_Overlay_ConnectTimeout", resourceCulture);
+            }
+        }
+
+        /// <summary>
+        ///   Looks up a localized string similar to The calibration overlay closed before calibration finished..
+        /// </summary>
+        public static string Aero_Overlay_Exited {
+            get {
+                return ResourceManager.GetString("Aero_Overlay_Exited", resourceCulture);
+            }
+        }
+
         /// <summary>
         ///   Looks up a localized string similar to The gaze overlay program does not exist!.
         /// </summary>
