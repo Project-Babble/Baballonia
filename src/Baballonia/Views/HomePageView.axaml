@@ -68,6 +68,7 @@
             <MultiBinding Converter="{StaticResource BooleanOrConverter}">
               <Binding Path="LeftCamera.IsCameraRunning"/>
               <Binding Path="RightCamera.IsCameraRunning"/>
+              <Binding Path="FaceCamera.IsCameraRunning"/>
             </MultiBinding>
           </SplitButton.IsEnabled>
           <SplitButton.Content>
@@ -95,6 +96,17 @@
                 </MenuItem.Icon>
               </MenuItem>
               <MenuItem Click="OnCalibrationMenuItemClick" x:Name="BlinkOnly" Header="Blink Calibration">
+                <MenuItem.Icon>
+                  <PathIcon Data="{StaticResource HeadsetVrRegular}" />
+                </MenuItem.Icon>
+              </MenuItem>
+              <Separator />
+              <MenuItem Click="OnCalibrationMenuItemClick" x:Name="FaceMouthCapture" Header="{x:Static assets:Resources.Home_Face_Capture_Mouth}">
+                <MenuItem.Icon>
+                  <PathIcon Data="{StaticResource HeadsetVrRegular}" />
+                </MenuItem.Icon>
+              </MenuItem>
+              <MenuItem Click="OnCalibrationMenuItemClick" x:Name="FaceEyeBrowCapture" Header="{x:Static assets:Resources.Home_Face_Capture_Eye}">
                 <MenuItem.Icon>
                   <PathIcon Data="{StaticResource HeadsetVrRegular}" />
                 </MenuItem.Icon>

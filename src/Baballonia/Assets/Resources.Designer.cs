@@ -1220,6 +1220,69 @@ namespace Baballonia.Assets {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to No frames from the camera this capture needs. Start it first..
+        /// </summary>
+        public static string Home_Face_Capture_Camera_Not_Running {
+            get {
+                return ResourceManager.GetString("Home_Face_Capture_Camera_Not_Running", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to Eye/Brow Data Capture.
+        /// </summary>
+        public static string Home_Face_Capture_Eye {
+            get {
+                return ResourceManager.GetString("Home_Face_Capture_Eye", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to Face data capture was interrupted.
+        /// </summary>
+        public static string Home_Face_Capture_Interrupted {
+            get {
+                return ResourceManager.GetString("Home_Face_Capture_Interrupted", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to Mouth Data Capture.
+        /// </summary>
+        public static string Home_Face_Capture_Mouth {
+            get {
+                return ResourceManager.GetString("Home_Face_Capture_Mouth", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to The VR overlay didn't respond. It may be out of date..
+        /// </summary>
+        public static string Home_Face_Capture_Overlay_Unresponsive {
+            get {
+                return ResourceManager.GetString("Home_Face_Capture_Overlay_Unresponsive", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to Enable "Share eye/face data" in Settings to run a data capture.
+        /// </summary>
+        public static string Home_Face_Capture_Sharing_Disabled {
+            get {
+                return ResourceManager.GetString("Home_Face_Capture_Sharing_Disabled", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to Face data uploaded, thank you!.
+        /// </summary>
+        public static string Home_Face_Capture_Uploaded {
+            get {
+                return ResourceManager.GetString("Home_Face_Capture_Uploaded", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to Left Camera Address.
         /// </summary>
         public static string Home_Left_Camera_Address {

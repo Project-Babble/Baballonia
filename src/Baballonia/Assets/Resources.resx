@@ -213,6 +213,27 @@
   <data name="Home_Face_Camera_Settings" xml:space="preserve">
     <value>Face Camera Settings</value>
   </data>
+  <data name="Home_Face_Capture_Camera_Not_Running" xml:space="preserve">
+    <value>No frames from the camera this capture needs. Start it first.</value>
+  </data>
+  <data name="Home_Face_Capture_Eye" xml:space="preserve">
+    <value>Eye/Brow Data Capture</value>
+  </data>
+  <data name="Home_Face_Capture_Interrupted" xml:space="preserve">
+    <value>Face data capture was interrupted</value>
+  </data>
+  <data name="Home_Face_Capture_Mouth" xml:space="preserve">
+    <value>Mouth Data Capture</value>
+  </data>
+  <data name="Home_Face_Capture_Overlay_Unresponsive" xml:space="preserve">
+    <value>The VR overlay didn't respond. It may be out of date.</value>
+  </data>
+  <data name="Home_Face_Capture_Sharing_Disabled" xml:space="preserve">
+    <value>Enable "Share eye/face data" in Settings to run a data capture</value>
+  </data>
+  <data name="Home_Face_Capture_Uploaded" xml:space="preserve">
+    <value>Face data uploaded, thank you!</value>
+  </data>
   <data name="Home_Right_Camera_Settings" xml:space="preserve">
     <value>Right Camera Settings</value>
   </data>
