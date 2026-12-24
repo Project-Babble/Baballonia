@@ -4,17 +4,19 @@ using System;
 
 namespace Baballonia.Services.Inference;
 
-public class EyeProcessingPipeline(IEyePipelineEventBus eyePipelineEventBus) : DefaultProcessingPipeline, IDisposable
+public class EyeProcessingPipeline(IEyePipelineEventBus eyePipelineEventBus) : DefaultProcessingPipeline
 {
     private readonly FastCorruptionDetector.FastCorruptionDetector _fastCorruptionDetector = new();
     private readonly ImageCollector _imageCollector = new();
 
     public bool StabilizeEyes { get; set; } = true;
 
-    public float[]? RunUpdate()
+    internal void ResetHistory() => _imageCollector.Reset();
+
+    public override float[]? RunUpdate()
     {
-        var frame = VideoSource?.GetFrame(ColorType.Gray8);
-        if(frame == null)
+        using var frame = VideoSource?.GetFrame(ColorType.Gray8);
+        if (frame == null)
             return null;
 
         if (_fastCorruptionDetector.IsCorrupted(frame).isCorrupted)
@@ -22,45 +24,47 @@ public class EyeProcessingPipeline(IEyePipelineEventBus eyePipelineEventBus) : D
 
         eyePipelineEventBus.Publish(new EyePipelineEvents.NewFrameEvent(frame));
 
-        var transformed = ImageTransformer?.Apply(frame);
-        if(transformed == null)
+        using var transformed = ImageTransformer?.Apply(frame);
+        if (transformed == null)
             return null;
 
         eyePipelineEventBus.Publish(new EyePipelineEvents.NewTransformedFrameEvent(transformed));
 
-        var collected = _imageCollector.Apply(transformed);
-        transformed.Dispose();
-        if (collected == null)
+        var planes = ImageTransformer is DualImageTransformer dual
+            ? _imageCollector.CollectPlanes(dual.LeftPlane, dual.RightPlane)
+            : _imageCollector.CollectPlanes(transformed);
+        if (planes == null || InferenceService == null)
             return null;
 
-        if (InferenceService == null)
-            return null;
-
-        ImageConverter?.Convert(collected, InferenceService.GetInputTensor());
-
-        var inferenceResult = InferenceService?.Run();
-        if(inferenceResult == null)
-            return null;
-
-        if (Filter != null)
+        var tensor = InferenceService.GetInputTensor();
+        if (ImageConverter is MatToFloatTensorConverter converter &&
+            tensor.Dimensions.Length == 4 && tensor.Dimensions[1] == planes.Length &&
+            tensor.Dimensions[2] == transformed.Rows && tensor.Dimensions[3] == transformed.Cols)
         {
-            inferenceResult = Filter.Filter(inferenceResult);
+            // Write NCHW directly, without packing the history into an interleaved image.
+            converter.ConvertPlanes(planes, tensor);
+        }
+        else if (ImageConverter != null)
+        {
+            using var collected = ImageCollector.Merge(planes);
+            ImageConverter.Convert(collected, tensor);
         }
 
-        ProcessExpressions(ref inferenceResult);
+        var inferenceResult = RunInference();
+        if (inferenceResult == null)
+            return null;
+
+        inferenceResult = ProcessRawEyeExpressions(inferenceResult, StabilizeEyes) ?? inferenceResult;
 
         eyePipelineEventBus.Publish(new EyePipelineEvents.NewFilteredResultEvent(inferenceResult));
-
-        frame.Dispose();
-        transformed.Dispose();
 
         return inferenceResult;
     }
 
-    private bool ProcessExpressions(ref float[] arKitExpressions)
+    internal static float[]? ProcessRawEyeExpressions(float[] arKitExpressions, bool stabilizeEyes)
     {
         if (arKitExpressions.Length < Utils.EyeRawExpressions)
-            return false;
+            return null;
 
         const float mulV = 2.0f;
         const float mulY = 2.0f;
@@ -73,12 +77,16 @@ public class EyeProcessingPipeline(IEyePipelineEventBus eyePipelineEventBus) : D
         var rightYaw = arKitExpressions[4] * mulV - mulV / 2;
         var rightLid = 1 - arKitExpressions[5];
 
-        var eyeY = (leftPitch * leftLid + rightPitch * rightLid) / (leftLid + rightLid);
+        // During a full blink neither lid can supply a weight. Keep OSC gaze finite.
+        var lidSum = leftLid + rightLid;
+        var eyeY = lidSum > 1e-6f
+            ? (leftPitch * leftLid + rightPitch * rightLid) / lidSum
+            : (leftPitch + rightPitch) / 2.0f;
 
         var leftEyeYawCorrected = rightYaw * (1 - leftLid) + leftYaw * leftLid;
         var rightEyeYawCorrected = leftYaw * (1 - rightLid) + rightYaw * rightLid;
 
-        if (StabilizeEyes)
+        if (stabilizeEyes)
         {
             var rawConvergence = (rightEyeYawCorrected - leftEyeYawCorrected) / 2.0f;
             var convergence = Math.Max(rawConvergence, 0.0f); // We clamp the value here to avoid accidental divergence, as the model sometimes decides that's a thing
@@ -89,35 +97,19 @@ public class EyeProcessingPipeline(IEyePipelineEventBus eyePipelineEventBus) : D
             rightEyeYawCorrected = averagedYaw + convergence;
         }
 
-        // [left pitch, left yaw, left lid...
-        float[] convertedExpressions = new float[Utils.EyeRawExpressions];
-
-        convertedExpressions[0] = rightEyeYawCorrected; // left pitch
-        convertedExpressions[1] = eyeY;                   // left yaw
-        convertedExpressions[2] = rightLid;               // left lid
-        convertedExpressions[3] = leftEyeYawCorrected;  // right pitch
-        convertedExpressions[4] = eyeY;                   // right yaw
-        convertedExpressions[5] = leftLid;                // right lid
-
-        arKitExpressions = convertedExpressions;
-
-        return true;
+        // The stable eye model predicts the right eye first. OSC expects left X, Y, lid first.
+        return [rightEyeYawCorrected, eyeY, rightLid, leftEyeYawCorrected, eyeY, leftLid];
     }
 
 
-    public void Dispose()
+    public override void Dispose()
     {
-        TryDisposeObject(VideoSource);
-        TryDisposeObject(ImageTransformer);
-        TryDisposeObject(ImageConverter);
-        TryDisposeObject(InferenceService);
-        TryDisposeObject(Filter);
-        TryDisposeObject(_fastCorruptionDetector);
-        TryDisposeObject(_imageCollector);
-    }
-
-    private void TryDisposeObject(object? obj)
-    {
-        (obj as IDisposable)?.Dispose();
+        lock (SyncRoot)
+        {
+            if (IsDisposed) return;
+            _fastCorruptionDetector.Dispose();
+            _imageCollector.Dispose();
+            base.Dispose();
+        }
     }
 }

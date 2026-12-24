@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Linq;
 
 namespace Baballonia.Services;
 
@@ -32,7 +31,7 @@ public class EyePipelineEventBus : GenericEventBus, IEyePipelineEventBus
 public class GenericEventBus : IEventBus
 {
     private readonly Dictionary<Type, List<Delegate>> _subscribers = new();
-    private object _lock = new();
+    private readonly object _lock = new();
 
     public void Subscribe<T>(Action<T> callback)
     {
@@ -67,8 +66,8 @@ public class GenericEventBus : IEventBus
         {
             if (_subscribers.TryGetValue(typeof(T), out var list))
             {
-                foreach (var callback in list.Cast<Action<T>>())
-                    callback(data);
+                foreach (var callback in list)
+                    ((Action<T>)callback)(data);
             }
         }
     }

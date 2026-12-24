@@ -1,5 +1,7 @@
 ﻿using Baballonia.Contracts;
 using Baballonia.Services.Inference.Enums;
+using System;
+using System.Threading;
 
 namespace Baballonia.Services.Inference;
 
@@ -7,41 +9,68 @@ public interface IProcessingPipeline
 {
     float[]? RunUpdate();
 }
-public class DefaultProcessingPipeline : IProcessingPipeline
+
+public class DefaultProcessingPipeline : IProcessingPipeline, IDisposable
 {
-    public IVideoSource? VideoSource;
+    // Workers and pipeline managers synchronize inference, reconfiguration and teardown here.
+    internal object SyncRoot { get; } = new();
+    internal AutoResetEvent SourceChanged { get; } = new(false);
+    internal bool IsDisposed { get; private set; }
+
+    private IVideoSource? _videoSource;
+    public IVideoSource? VideoSource
+    {
+        get => _videoSource;
+        set
+        {
+            _videoSource = value;
+            // A dual source can keep its identity when either camera changes.
+            SourceChanged.Set();
+        }
+    }
+
     public IImageTransformer? ImageTransformer;
     public IImageConverter? ImageConverter;
     public IInferenceRunner? InferenceService;
     public IFilter? Filter;
 
-    public float[]? RunUpdate()
+    public virtual float[]? RunUpdate()
     {
-        var frame = VideoSource?.GetFrame(ColorType.Gray8);
-        if(frame == null)
+        using var frame = VideoSource?.GetFrame(ColorType.Gray8);
+        if (frame == null)
             return null;
 
-
-        var transformed = ImageTransformer?.Apply(frame);
-        if(transformed == null)
-            return null;
-
-
-        if (InferenceService == null)
+        using var transformed = ImageTransformer?.Apply(frame);
+        if (transformed == null || InferenceService == null)
             return null;
 
         ImageConverter?.Convert(transformed, InferenceService.GetInputTensor());
+        return RunInference();
+    }
 
-        var inferenceResult = InferenceService?.Run();
-        if(inferenceResult == null)
-            return null;
+    protected float[]? RunInference()
+    {
+        var result = InferenceService?.Run();
+        return result != null && Filter != null ? Filter.Filter(result) : result;
+    }
 
-        if(Filter != null)
-            inferenceResult = Filter.Filter(inferenceResult);
-
-        frame.Dispose();
-        transformed.Dispose();
-
-        return inferenceResult;
+    public virtual void Dispose()
+    {
+        lock (SyncRoot)
+        {
+            if (IsDisposed) return;
+            IsDisposed = true;
+            _videoSource?.Dispose();
+            _videoSource = null;
+            SourceChanged.Dispose();
+            (InferenceService as IDisposable)?.Dispose();
+            InferenceService = null;
+            (ImageTransformer as IDisposable)?.Dispose();
+            ImageTransformer = null;
+            (ImageConverter as IDisposable)?.Dispose();
+            ImageConverter = null;
+            (Filter as IDisposable)?.Dispose();
+            Filter = null;
+        }
     }
 }

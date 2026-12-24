@@ -1,101 +1,62 @@
-﻿using System;
+using System;
+using System.Diagnostics;
 
 namespace Baballonia.Services.Inference.Filters;
 
 public class OneEuroFilter : IFilter
 {
-    private float[] minCutoff;
-    private float[] beta;
-    private float[] dCutoff;
-    private float[] xPrev;
-    private float[] dxPrev;
-    private DateTime tPrev;
+    private readonly float _minCutoff;
+    private readonly float _beta;
+    private readonly float[] _previousDerivative;
+    private float[] _previous;
+    private long _lastTimestamp;
+
     public OneEuroFilter(float[] x0, float minCutoff = 1.0f, float beta = 0.0f)
     {
-        float dx0 = 0.0f;
-        float dCutoff = 1.0f;
-        int length = x0.Length;
-        this.minCutoff = CreateFilledArray(length, minCutoff);
-        this.beta = CreateFilledArray(length, beta);
-        this.dCutoff = CreateFilledArray(length, dCutoff);
-        // Previous values.
-        this.xPrev = (float[])x0.Clone();
-        this.dxPrev = CreateFilledArray(length, dx0);
-        this.tPrev = DateTime.UtcNow;
+        _minCutoff = minCutoff;
+        _beta = beta;
+        _previous = (float[])x0.Clone();
+        _previousDerivative = new float[x0.Length];
+        _lastTimestamp = Stopwatch.GetTimestamp();
     }
 
     public float[] Filter(float[] x)
     {
-        if (x.Length != xPrev.Length)
-            throw new ArgumentException($"Input shape does not match initial shape. Expected: {xPrev.Length}, got: {x.Length}");
+        if (x.Length != _previous.Length)
+            throw new ArgumentException($"Input shape does not match initial shape. Expected: {_previous.Length}, got: {x.Length}");
 
-        DateTime now = DateTime.UtcNow;
-        float elapsedTime = (float)(now - tPrev).TotalSeconds;
-
-        if (elapsedTime == 0.0f)
+        var now = Stopwatch.GetTimestamp();
+        var elapsed = (float)((now - _lastTimestamp) / (double)Stopwatch.Frequency);
+        _lastTimestamp = now;
+        if (elapsed == 0)
         {
-            xPrev = (float[])x.Clone();
+            _previous = (float[])x.Clone();
             return x;
         }
 
-        float[] t_e = CreateFilledArray(x.Length, elapsedTime);
-
-        // Derivative
-        float[] dx = new float[x.Length];
+        // The derivative cutoff is 1 Hz for every channel. Only the output array
+        // escapes this call, and consumers may still be using the previous one.
+        float derivativeAlpha = SmoothingFactor(elapsed, 1f);
+        var output = new float[x.Length];
         for (int i = 0; i < x.Length; i++)
         {
-            dx[i] = (x[i] - xPrev[i]) / t_e[i];
+            float previous = _previous[i];
+            float derivative = (x[i] - previous) / elapsed;
+            float smoothed = derivativeAlpha * derivative + (1 - derivativeAlpha) * _previousDerivative[i];
+            _previousDerivative[i] = smoothed;
+
+            float cutoff = _minCutoff + _beta * MathF.Abs(smoothed);
+            float alpha = SmoothingFactor(elapsed, cutoff);
+            output[i] = alpha * x[i] + (1 - alpha) * previous;
         }
 
-        float[] a_d = SmoothingFactor(t_e, dCutoff);
-        float[] dxHat = ExponentialSmoothing(a_d, dx, dxPrev);
-
-        // Adjusted cutoff
-        float[] cutoff = new float[x.Length];
-        for (int i = 0; i < x.Length; i++)
-        {
-            cutoff[i] = minCutoff[i] + beta[i] * Math.Abs(dxHat[i]);
-        }
-
-        float[] a = SmoothingFactor(t_e, cutoff);
-        float[] xHat = ExponentialSmoothing(a, x, xPrev);
-
-        // Store previous values
-        xPrev = xHat;
-        dxPrev = dxHat;
-        tPrev = now;
-
-        return xHat;
+        _previous = output;
+        return output;
     }
 
-    private float[] CreateFilledArray(int length, float value)
+    private static float SmoothingFactor(float elapsed, float cutoff)
     {
-        float[] arr = new float[length];
-        for (int i = 0; i < length; i++) arr[i] = value;
-        return arr;
+        float r = MathF.Tau * cutoff * elapsed;
+        return r / (r + 1);
     }
-
-    private float[] SmoothingFactor(float[] t_e, float[] cutoff)
-    {
-        int length = t_e.Length;
-        float[] result = new float[length];
-        for (int i = 0; i < length; i++)
-        {
-            float r = 2 * (float)Math.PI * cutoff[i] * t_e[i];
-            result[i] = r / (r + 1);
-        }
-        return result;
-    }
-
-    private float[] ExponentialSmoothing(float[] a, float[] x, float[] xPrev)
-    {
-        int length = a.Length;
-        float[] result = new float[length];
-        for (int i = 0; i < length; i++)
-        {
-            result[i] = a[i] * x[i] + (1 - a[i]) * xPrev[i];
-        }
-        return result;
-    }
-
 }

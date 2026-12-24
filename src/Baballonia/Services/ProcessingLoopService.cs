@@ -3,6 +3,7 @@ using Baballonia.Services.events;
 using Baballonia.Services.Inference;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Threading;
 
 namespace Baballonia.Services;
 
@@ -10,23 +11,20 @@ public class ProcessingLoopService : IDisposable
 {
     public record struct Expressions(float[]? FaceExpression, float[]? EyeExpression);
 
-    public event Action<Expressions> ExpressionChangeEvent;
+    /// <summary>
+    /// Called synchronously on the corresponding camera worker. Eye and face notifications can run
+    /// concurrently. Each result is a per-frame snapshot. Subscribers must treat arrays as read-only.
+    /// </summary>
+    public event Action<Expressions>? ExpressionChangeEvent;
 
     private readonly ILogger<ProcessingLoopService> _logger;
-    private readonly FaceProcessingPipeline _faceProcessingPipeline;
-    private readonly FacePipelineManager _facePipelineManager;
-    private readonly IFacePipelineEventBus _facePipelineEventBus;
-    private readonly EyeProcessingPipeline _eyeProcessingPipeline;
-    private readonly EyePipelineManager _eyePipelineManager;
-    private readonly IEyePipelineEventBus _eyePipelineEventBus;
-    private int _faceTrackingExceptions;
-    private int _eyeTrackingExceptions;
-
-    private readonly DispatcherTimer _drawTimer = new()
-    {
-        Interval = TimeSpan.FromMilliseconds(10)
-    };
-
+    private readonly FaceProcessingPipeline _face;
+    private readonly EyeProcessingPipeline _eye;
+    private readonly Thread _eyeThread;
+    private readonly Thread _faceThread;
+    private readonly object _lifecycle = new();
+    private volatile bool _paused;
+    private volatile bool _stopping;
 
     public ProcessingLoopService(
         ILogger<ProcessingLoopService> logger,
@@ -35,77 +33,146 @@ public class ProcessingLoopService : IDisposable
         FacePipelineManager facePipelineManager, EyePipelineManager eyePipelineManager)
     {
         _logger = logger;
-        _eyeProcessingPipeline = eyeProcessingPipeline;
-        _faceProcessingPipeline = faceProcessingPipeline;
-        _facePipelineEventBus = facePipelineEventBus;
-        _eyePipelineEventBus = eyePipelineEventBus;
-        _facePipelineManager = facePipelineManager;
-        _eyePipelineManager = eyePipelineManager;
+        _eye = eyeProcessingPipeline;
+        _face = faceProcessingPipeline;
 
-        _drawTimer.Tick += TimerEvent;
-        _drawTimer.Start();
+        _eyeThread = new Thread(() => Run(_eye, () => eyePipelineManager.StopAllCameras(),
+            ex => eyePipelineEventBus.Publish(new EyePipelineEvents.ExceptionEvent(ex))))
+            { IsBackground = true, Name = "EyeInference" };
+        _faceThread = new Thread(() => Run(_face, () => facePipelineManager.StopCamera(),
+            ex => facePipelineEventBus.Publish(new FacePipelineEvents.ExceptionEvent(ex))))
+            { IsBackground = true, Name = "FaceInference" };
+        _eyeThread.Start();
+        _faceThread.Start();
     }
 
-    private void TimerEvent(object? s, EventArgs e)
+    private void Run(DefaultProcessingPipeline pipeline, Action stop, Action<Exception> report)
     {
-        var expressions = new Expressions();
+        var eye = ReferenceEquals(pipeline, _eye);
+        int failures = 0;
+        WaitHandle[]? previous = null;
+        WaitHandle[] waitSet = [];
 
-        try
+        while (!_stopping)
         {
-            var faceExpression = _faceProcessingPipeline.RunUpdate();
-            if (faceExpression != null)
-                expressions.FaceExpression = faceExpression;
-            _faceTrackingExceptions = 0;
-        }
-        catch (Exception ex)
-        {
-            if (_faceTrackingExceptions++ < 3)
-                _logger.LogError("Unexpected exception in Face Tracking pipeline; allowing it to continue in case it is anomalous: {}", ex);
-            else
+            float[]? result;
+            try
             {
-                _logger.LogError("Unexpected exception in Face Tracking pipeline; stopping due to exceeding the failure limit: {}", ex);
-                _facePipelineManager.StopCamera();
-            }
-            _facePipelineEventBus.Publish(new FacePipelineEvents.ExceptionEvent(ex));
-        }
+                IVideoSource? source;
+                WaitHandle[] signals;
+                lock (pipeline.SyncRoot)
+                {
+                    source = pipeline.VideoSource;
+                    signals = source?.GetFrameWaitHandles() ?? [];
+                }
 
-        try
-        {
-            var eyeExpression = _eyeProcessingPipeline.RunUpdate();
-            if (eyeExpression != null)
-                expressions.EyeExpression = eyeExpression;
-            _eyeTrackingExceptions = 0;
-        }
-        catch (Exception ex)
-        {
-            if (_eyeTrackingExceptions++ < 3)
-                _logger.LogError("Unexpected exception in Eye Tracking pipeline; allowing it to continue in case it is anomalous: {}", ex);
-            else
+                // SourceChanged also wakes an idle worker on resume, shutdown and camera swaps.
+                if (_paused || source == null)
+                {
+                    if (source == null) failures = 0;
+                    pipeline.SourceChanged.WaitOne();
+                    continue;
+                }
+
+                if (signals.Length == 0)
+                {
+                    // Preserve support for third-party sources without a frame notification.
+                    if (pipeline.SourceChanged.WaitOne(10)) continue;
+                }
+                else
+                {
+                    if (!ReferenceEquals(previous, signals))
+                    {
+                        waitSet = [pipeline.SourceChanged, .. signals];
+                        previous = signals;
+                    }
+
+                    try
+                    {
+                        if (WaitHandle.WaitAny(waitSet) == 0) continue;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Detachment or an unplug can close the borrowed handle before WaitAny.
+                        // Re-read the set, backing off if the source still reports a closed handle.
+                        pipeline.SourceChanged.WaitOne(10);
+                        continue;
+                    }
+                }
+
+                lock (pipeline.SyncRoot)
+                {
+                    if (_stopping || _paused || !ReferenceEquals(source, pipeline.VideoSource)) continue;
+                    result = pipeline.RunUpdate();
+                }
+                failures = 0;
+            }
+            catch (Exception ex)
             {
-                _logger.LogError("Unexpected exception in Eye Tracking pipeline; stopping due to exceeding the failure limit: {}", ex);
-                _eyePipelineManager.StopAllCameras();
+                if (_stopping) return;
+                _logger.LogError(ex, "{Worker} failed on {Count} consecutive frames", Thread.CurrentThread.Name, ++failures);
+                if (failures <= 3) continue;
+                failures = 0;
+                try
+                {
+                    stop();
+                }
+                catch (Exception stopError)
+                {
+                    _logger.LogError(stopError, "Could not shut down the failed camera");
+                }
+                Dispatcher.UIThread.Post(() => report(ex));
+                continue;
             }
-            _eyePipelineEventBus.Publish(new EyePipelineEvents.ExceptionEvent(ex));
+
+            if (result == null || _stopping || _paused) continue;
+            var expressions = eye ? new Expressions(null, result) : new Expressions(result, null);
+            // Keep OSC and calibration outside the pipeline lock. A consumer failure should never
+            // disconnect a camera or prevent the other consumers from seeing a valid frame.
+            foreach (var handler in Delegate.EnumerateInvocationList(ExpressionChangeEvent))
+            {
+                try
+                {
+                    handler(expressions);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to deliver tracking results to {Handler}", handler.Method.Name);
+                }
+            }
         }
-
-        if (expressions.FaceExpression != null || expressions.EyeExpression != null)
-            ExpressionChangeEvent?.Invoke(expressions);
     }
 
-    public void Start()
+    public void Start() => SetPaused(false);
+
+    public void Pause() => SetPaused(true);
+
+    private void SetPaused(bool paused)
     {
-        _drawTimer.Start();
+        lock (_lifecycle)
+        {
+            if (_stopping) return;
+            _paused = paused;
+            WakeWorkers();
+        }
     }
 
-    public void Pause()
+    private void WakeWorkers()
     {
-        _drawTimer.Stop();
+        _eye.SourceChanged.Set();
+        _face.SourceChanged.Set();
     }
 
     public void Dispose()
     {
-        _drawTimer.Stop();
-        _faceProcessingPipeline.VideoSource?.Dispose();
-        _eyeProcessingPipeline.VideoSource?.Dispose();
+        lock (_lifecycle)
+        {
+            if (_stopping) return;
+            _stopping = true;
+            WakeWorkers();
+        }
+        // DI owns the pipelines and disposes their cameras and models after both workers exit.
+        if (Thread.CurrentThread != _eyeThread) _eyeThread.Join();
+        if (Thread.CurrentThread != _faceThread) _faceThread.Join();
     }
 }

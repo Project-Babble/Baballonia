@@ -5,109 +5,107 @@ using System;
 
 namespace Baballonia.Services.Inference;
 
-public class ImageTransformer : IImageTransformer
+public class ImageTransformer : IImageTransformer, IDisposable
 {
-    public CameraSettings Transformation;
-    public Size TargetSize = new Size(224,224);
+    public CameraSettings Transformation = new(Camera.Face, new RegionOfInterest());
+    public Size TargetSize = new(224, 224);
 
-    public ImageTransformer()
-    {
-        var roi = new RegionOfInterest();
-        Transformation = new CameraSettings(Camera.Face, roi);
-    }
+    // Each transformer belongs to one pipeline. Keep scratch buffers private to that worker.
+    private Mat? _adjusted;
+    private Mat<double>? _matrix;
+    private CameraSettings? _matrixSettings;
+    private Size _matrixSource;
+    private Size _matrixTarget;
 
     public Mat? Apply(Mat image)
     {
-        int roiX = (int)Transformation.Roi.X;
-        int roiY = (int)Transformation.Roi.Y;
-        int roiWidth = (int)Transformation.Roi.Width;
-        int roiHeight = (int)Transformation.Roi.Height;
-        int maxWidth = image.Width;
-        int maxHeight = image.Height;
-
-        // Ensure ROI is within bounds
-        Rect roi;
-        if (roiX < 0 || roiY < 0 || roiWidth <= 0 || roiHeight <= 0 ||
-            roiX + roiWidth > maxWidth || roiY + roiHeight > maxHeight ||
-            roiWidth == maxWidth || roiHeight == maxHeight)
+        var result = new Mat();
+        try
         {
-            roi = new Rect(0, 0, maxWidth, maxHeight);
+            if (ApplyInto(image, result))
+                return result;
+
+            result.Dispose();
+            return null;
         }
-        else
+        catch
         {
-            roi = new Rect(roiX, roiY, roiWidth, roiHeight);
+            result.Dispose();
+            throw;
         }
-
-        using var roiMat = new Mat(image, roi);
-
-        Mat resultMat = roiMat.Clone();
-
-        var channels = resultMat.Channels();
-        // Convert to grayscale or extract red channel
-        if (channels >= 2)
-        {
-            var newMat = new Mat();
-            if (Transformation.UseRedChannel)
-                Cv2.ExtractChannel(resultMat, newMat, 0);
-            else
-                Cv2.CvtColor(resultMat, newMat, ColorConversionCodes.BGR2GRAY);
-
-            resultMat.Dispose();
-            resultMat = newMat;
-        }
-
-        // Adjust brightness
-        if (Transformation.Gamma is not 1f)
-        {
-            var newMat = new Mat();
-            resultMat.ConvertTo(newMat, image.Type(),Transformation.Gamma);
-            resultMat.Dispose();
-            resultMat = newMat;
-        }
-
-        // Adjust brightness and type conversion
-
-        double rotationRadians = Transformation.RotationRadians;
-        bool hFlip = Transformation.UseHorizontalFlip;
-        bool vFlip = Transformation.UseVerticalFlip;
-
-        if (rotationRadians != 0 || hFlip || vFlip)
-        {
-            double cos = Math.Cos(rotationRadians), sin = Math.Sin(rotationRadians);
-            double scale = 1.0 / (Math.Abs(cos) + Math.Abs(sin));
-            double hscale = (hFlip ? -1.0 : 1.0) * scale;
-            double vscale = (vFlip ? -1.0 : 1.0) * scale;
-
-            using var matrix = new Mat<double>(2, 3);
-            Span<double> data = matrix.AsSpan<double>();
-
-            data[0] = (double)TargetSize.Width / resultMat.Width * cos * hscale;
-            data[1] = (double)TargetSize.Height / resultMat.Height * sin * hscale;
-            data[2] = ((double)TargetSize.Width -
-                       ((double)TargetSize.Width * cos + (double)TargetSize.Height * sin) * hscale) * 0.5;
-
-            data[3] = -(double)TargetSize.Width / resultMat.Width * sin * vscale;
-            data[4] = (double)TargetSize.Height / resultMat.Height * cos * vscale;
-            data[5] = ((double)TargetSize.Height +
-                       ((double)TargetSize.Width * sin - (double)TargetSize.Height * cos) * vscale) * 0.5;
-
-
-            Cv2.WarpAffine(resultMat, resultMat, matrix, TargetSize);
-        }
-        else
-        {
-            try
-            {
-                Cv2.Resize(resultMat, resultMat, TargetSize);
-            }
-            catch
-            {
-                resultMat.Dispose();
-                return null;
-            }
-        }
-
-        return resultMat;
     }
 
+    internal bool ApplyInto(Mat image, Mat destination)
+    {
+        var settings = Transformation;
+        var crop = settings.Roi;
+        var width = image.Width;
+        var height = image.Height;
+        var validCrop = crop.X >= 0 && crop.Y >= 0 && crop.Width > 0 && crop.Height > 0 &&
+                        crop.Width < width && crop.Height < height &&
+                        crop.X <= width - crop.Width && crop.Y <= height - crop.Height;
+        using var roi = validCrop ? new Mat(image, new Rect(crop.X, crop.Y, crop.Width, crop.Height)) : null;
+
+        // In the common grayscale case, resize directly from the camera buffer or ROI.
+        var source = roi ?? image;
+        if (source.Channels() >= 2)
+        {
+            _adjusted ??= new Mat();
+            if (settings.UseRedChannel)
+                Cv2.ExtractChannel(source, _adjusted, 0);
+            else
+                Cv2.CvtColor(source, _adjusted, ColorConversionCodes.BGR2GRAY);
+            source = _adjusted;
+        }
+
+        if (settings.Gamma != 1f)
+        {
+            _adjusted ??= new Mat();
+            source.ConvertTo(_adjusted, source.Type(), settings.Gamma);
+            source = _adjusted;
+        }
+
+        if (settings.RotationRadians != 0 || settings.UseHorizontalFlip || settings.UseVerticalFlip)
+        {
+            Cv2.WarpAffine(source, destination, GetMatrix(settings, source.Size()), TargetSize);
+            return true;
+        }
+
+        if (source.Empty() || TargetSize.Width <= 0 || TargetSize.Height <= 0)
+            return false;
+
+        Cv2.Resize(source, destination, TargetSize);
+        return true;
+    }
+
+    private Mat<double> GetMatrix(CameraSettings settings, Size source)
+    {
+        if (_matrix != null && _matrixSettings == settings && _matrixSource == source && _matrixTarget == TargetSize)
+            return _matrix;
+
+        _matrix ??= new Mat<double>(2, 3);
+        Span<double> data = _matrix.AsSpan<double>();
+        double cos = Math.Cos(settings.RotationRadians), sin = Math.Sin(settings.RotationRadians);
+        double scale = 1.0 / (Math.Abs(cos) + Math.Abs(sin));
+        double hscale = (settings.UseHorizontalFlip ? -1.0 : 1.0) * scale;
+        double vscale = (settings.UseVerticalFlip ? -1.0 : 1.0) * scale;
+
+        data[0] = (double)TargetSize.Width / source.Width * cos * hscale;
+        data[1] = (double)TargetSize.Height / source.Height * sin * hscale;
+        data[2] = (TargetSize.Width - (TargetSize.Width * cos + TargetSize.Height * sin) * hscale) * 0.5;
+        data[3] = -(double)TargetSize.Width / source.Width * sin * vscale;
+        data[4] = (double)TargetSize.Height / source.Height * cos * vscale;
+        data[5] = (TargetSize.Height + (TargetSize.Width * sin - TargetSize.Height * cos) * vscale) * 0.5;
+
+        _matrixSettings = settings;
+        _matrixSource = source;
+        _matrixTarget = TargetSize;
+        return _matrix;
+    }
+
+    public void Dispose()
+    {
+        _matrix?.Dispose();
+        _adjusted?.Dispose();
+    }
 }

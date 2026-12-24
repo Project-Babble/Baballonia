@@ -5,7 +5,6 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OscCore;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -23,18 +22,16 @@ public class ParameterSenderService : BackgroundService
     private readonly ICalibrationService _calibrationService;
     private readonly ILogger<ParameterSenderService> _logger;
 
-    private string _prefix = "";
-    private bool _sendNativeVrcEyeTracking;
-    private bool _sendNativeVrcFaceTracking;
-    private volatile bool _faceTrackingPayloadDirty;
-    private readonly VrcFaceTrackingPayload _faceTrackingPayload = new();
+    private readonly ProcessingLoopService _processingLoop;
+    private readonly LatestExpressions _pending = new();
+    private string? _prefix;
+    private KeyValuePair<string, string>[] _eyes = [];
+    private KeyValuePair<string, string>[] _face = [];
+    private bool _sendVrchatEyes;
+    private VrcFaceTrackingPayload? _facePayload;
     private bool _useDfr;
-    private bool _useNativeVrcft;
-    private bool? _appliedUseNativeVrcft;
-    private volatile bool _nativeVrcftDirty;
-    private readonly ConcurrentQueue<OscMessage> _vrcftQueue = new();
-    private readonly ConcurrentQueue<OscMessage> _dfrQueue = new();
-    private readonly ConcurrentQueue<OscMessage> _vrchatQueue = new();
+    private bool _bundledRequested;
+    private bool _bundledActive;
 
     // Expression parameter names
     public static readonly Dictionary<string, string> EyeExpressionMap = new()
@@ -120,190 +117,201 @@ public class ParameterSenderService : BackgroundService
         this._calibrationService = calibrationService;
         this._logger = logger;
 
-         processingLoopService.ExpressionChangeEvent += ExpressionUpdateHandler;
+        _processingLoop = processingLoopService;
+        _processingLoop.ExpressionChangeEvent += _pending.Publish;
     }
 
     protected override async Task ExecuteAsync(CancellationToken cancellationToken)
     {
-        _logger.LogDebug("Starting Parameter Sender Service...");
-        _logger.LogDebug("OSC parameter mapping initialized with {EyeCount} eye expressions and {FaceCount} face expressions",
-            EyeExpressionMap.Count, FaceExpressionMap.Count);
-
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                _prefix = _localSettingsService.ReadSetting<string>("AppSettings_OSCPrefix");
-                var useVrchatNative = OutputModeSettings.Read(_localSettingsService) == OutputMode.VrchatNative;
-                _sendNativeVrcEyeTracking = useVrchatNative &&
-                                            _localSettingsService.ReadSetting<bool>(OutputModeSettings.NativeEyeTrackingKey);
-                _sendNativeVrcFaceTracking = useVrchatNative &&
-                                             _localSettingsService.ReadSetting<bool>(OutputModeSettings.NativeFaceTrackingKey);
-                _useDfr = _localSettingsService.ReadSetting<bool>("AppSettings_UseDFR");
-                _useNativeVrcft = _nativeVrcftService.IsSupported &&
-                                  _localSettingsService.ReadSetting<bool>(OutputModeSettings.UseNativeVrcftKey);
-                await ApplyNativeVrcftSetting();
-                await SendAndClearQueue(cancellationToken);
-                await Task.Delay(10, cancellationToken);
-            }
-            catch (Exception)
-            {
-                // ignore
-            }
-        }
-    }
-
-    private void ExpressionUpdateHandler(ProcessingLoopService.Expressions expressions)
-    {
-        if (expressions.EyeExpression != null)
-            ProcessEyeExpressionData(expressions.EyeExpression);
-        if (expressions.FaceExpression != null)
-            ProcessFaceExpressionData(expressions.FaceExpression);
-    }
-
-    private void ProcessEyeExpressionData(float[] expressions)
-    {
-        if (expressions is null) return;
-        if (expressions.Length == 0) return;
-
-        for (var i = 0; i < Math.Min(expressions.Length, EyeExpressionMap.Count); i++)
-        {
-            var weight = expressions[i];
-            var eyeElement = EyeExpressionMap.ElementAt(i);
-            var settings = _calibrationService.GetExpressionSettings(eyeElement.Key);
-
-            var value = weight.Remap(settings.Lower, settings.Upper, settings.Min, settings.Max);
-            _vrcftQueue.Enqueue(new OscMessage(_prefix + eyeElement.Value, value));
-            if (_useNativeVrcft)
-                _nativeVrcftService.SetExpression(eyeElement.Key, value);
-        }
-
-        _nativeVrcftDirty = _useNativeVrcft;
-
-        if (_useDfr)
-            ProcessNativeVrcEyeTracking(expressions, _dfrQueue);
-
-        if (_sendNativeVrcEyeTracking)
-            ProcessNativeVrcEyeTracking(expressions, _vrchatQueue);
-
-        if (_sendNativeVrcFaceTracking)
-        {
-            // The face payload also carries eye keys; leave them at 0 unless eye tracking is enabled
-            if (_sendNativeVrcEyeTracking)
-                _faceTrackingPayload.SetEyes(expressions[0], expressions[1], GetWeightedEyeLid(expressions[2], "LeftEyeLid"),
-                    expressions[3], expressions[4], GetWeightedEyeLid(expressions[5], "RightEyeLid"));
-            else
-                _faceTrackingPayload.ClearEyes();
-            _faceTrackingPayloadDirty = true;
-        }
-    }
-
-    private float GetWeightedEyeLid(float lid, string name)
-    {
-        var settings = _calibrationService.GetExpressionSettings(name);
-        return lid.Remap(settings.Lower, settings.Upper, settings.Min, settings.Max);
-    }
-
-    private void ProcessNativeVrcEyeTracking(float[] expressions, ConcurrentQueue<OscMessage> queue)
-    {
-        var leftEyeX = expressions[0];
-        var leftEyeY = expressions[1];
-        var leftEyeLid = expressions[2];
-        var rightEyeX = expressions[3];
-        var rightEyeY = expressions[4];
-        var rightEyeLid = expressions[5];
-
-        var weightedLeftEyeLid = GetWeightedEyeLid(leftEyeLid, "LeftEyeLid");
-        var weightedRightEyeLid = GetWeightedEyeLid(rightEyeLid, "RightEyeLid");
-        var averageLid = (weightedLeftEyeLid + weightedRightEyeLid) / 2f;
-        queue.Enqueue(new OscMessage("/tracking/eye/EyesClosedAmount", 1f - Math.Clamp(averageLid, 0f, 1f)));
-
-        // Convert normalized eye positions to angles
-        const float maxEyeAngle = 45f;
-        leftEyeX *= maxEyeAngle;
-        leftEyeY *= -maxEyeAngle; // Negative because Y is inverted (up is negative pitch)
-        rightEyeX *= maxEyeAngle;
-        rightEyeY *= -maxEyeAngle; // Negative because Y is inverted (up is negative pitch)
-        queue.Enqueue(new OscMessage("/tracking/eye/LeftRightPitchYaw", leftEyeY, rightEyeX, rightEyeY, leftEyeX));
-    }
-
-    private void ProcessFaceExpressionData(float[] expressions)
-    {
-        if (expressions == null) return;
-        if (expressions.Length == 0) return;
-
-        for (var i = 0; i < Math.Min(expressions.Length, FaceExpressionMap.Count); i++)
-        {
-            var weight = expressions[i];
-            var faceElement = FaceExpressionMap.ElementAt(i);
-            var settings = _calibrationService.GetExpressionSettings(faceElement.Key);
-
-            var value = Math.Clamp(
-                weight.Remap(settings.Lower, settings.Upper, settings.Min, settings.Max),
-                settings.Min,
-                settings.Max);
-            _vrcftQueue.Enqueue(new OscMessage(_prefix + faceElement.Value, value));
-            if (_useNativeVrcft)
-                _nativeVrcftService.SetExpression(faceElement.Key, value);
-            if (_sendNativeVrcFaceTracking)
-                _faceTrackingPayload.SetFace(faceElement.Key, value);
-        }
-
-        _nativeVrcftDirty = _useNativeVrcft;
-        _faceTrackingPayloadDirty = _sendNativeVrcFaceTracking;
-    }
-
-    private async Task ApplyNativeVrcftSetting()
-    {
-        // Only act on changes, so a failed start isn't retried every tick. Toggling the setting retries.
-        if (_appliedUseNativeVrcft == _useNativeVrcft)
-            return;
-
-        _appliedUseNativeVrcft = _useNativeVrcft;
         try
         {
-            if (_useNativeVrcft)
-                await _nativeVrcftService.StartAsync();
-            else
-                await _nativeVrcftService.StopAsync();
+            // Apply startup settings even before a camera starts. The timeout only handles
+            // settings changes while idle. New frames wake the sender immediately.
+            ProcessingLoopService.Expressions? update = null;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await RefreshOutputsAsync();
+                    if (update is { } sample)
+                        await SendAsync(sample, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to send tracking parameters");
+                    await Task.Delay(100, cancellationToken);
+                }
+
+                update = await _pending.ReadAsync(250, cancellationToken);
+            }
         }
-        catch (Exception e)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            _logger.LogError(e, "Failed to toggle native VRCFaceTracking");
+            // BackgroundService requested shutdown.
+        }
+        finally
+        {
+            _processingLoop.ExpressionChangeEvent -= _pending.Publish;
+            if (_bundledRequested)
+                await _nativeVrcftService.StopAsync();
         }
     }
 
-    private async Task SendAndClearQueue(CancellationToken cancellationToken)
+    private async Task RefreshOutputsAsync()
     {
-        // The VRCFT module queue is always sent too, for backwards compatibility
-        if (_nativeVrcftDirty)
+        var prefix = _localSettingsService.ReadSetting<string>("AppSettings_OSCPrefix") ?? "";
+        if (_prefix != prefix)
         {
-            _nativeVrcftDirty = false;
-            await _nativeVrcftService.FlushAsync(cancellationToken);
+            // Preserve model order and avoid walking a dictionary or concatenating a prefix per channel per frame.
+            _eyes = EyeExpressionMap.Select(p => KeyValuePair.Create(p.Key, prefix + p.Value)).ToArray();
+            _face = FaceExpressionMap.Select(p => KeyValuePair.Create(p.Key, prefix + p.Value)).ToArray();
+            _prefix = prefix;
         }
 
-        if (!_vrcftQueue.IsEmpty)
+        var mode = OutputModeSettings.Read(_localSettingsService);
+        _useDfr = _localSettingsService.ReadSetting<bool>("AppSettings_UseDFR");
+        _sendVrchatEyes = mode == OutputMode.VrchatNative &&
+                          _localSettingsService.ReadSetting<bool>(OutputModeSettings.NativeEyeTrackingKey);
+        if (mode == OutputMode.VrchatNative &&
+            _localSettingsService.ReadSetting<bool>(OutputModeSettings.NativeFaceTrackingKey))
         {
-            await _vrcftModuleSendService.Send(_vrcftQueue.ToArray(), cancellationToken);
-            _vrcftQueue.Clear();
+            _facePayload ??= new VrcFaceTrackingPayload();
+            if (!_sendVrchatEyes)
+                _facePayload.ClearEyes();
+        }
+        else
+        {
+            _facePayload = null;
         }
 
-        if (!_dfrQueue.IsEmpty)
+        var bundled = mode == OutputMode.BundledVrcft && _nativeVrcftService.IsSupported;
+        if (_bundledRequested == bundled)
+            return;
+
+        // A failed start should not prevent external OSC delivery or retry every frame.
+        _bundledRequested = bundled;
+        _bundledActive = false;
+        try
         {
-            await _dfrSendService.Send(_dfrQueue.ToArray(), cancellationToken);
-            _dfrQueue.Clear();
+            if (bundled)
+            {
+                await _nativeVrcftService.StartAsync();
+                _bundledActive = true;
+            }
+            else
+            {
+                await _nativeVrcftService.StopAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to toggle native VRCFaceTracking");
+        }
+    }
+
+    private async Task SendAsync(ProcessingLoopService.Expressions sample, CancellationToken ct)
+    {
+        var eyes = sample.EyeExpression;
+        var face = sample.FaceExpression;
+        var eyeCount = Math.Min(eyes?.Length ?? 0, _eyes.Length);
+        var faceCount = Math.Min(face?.Length ?? 0, _face.Length);
+        var messages = new OscMessage[eyeCount + faceCount];
+
+        // Only this consumer touches the output payloads. The inference workers never wait on a socket.
+        float leftLid = 0, rightLid = 0;
+        for (var i = 0; i < eyeCount; i++)
+        {
+            var (name, address) = _eyes[i];
+            var settings = _calibrationService.GetExpressionSettings(name);
+            var value = eyes![i].Remap(settings.Lower, settings.Upper, settings.Min, settings.Max);
+            messages[i] = new OscMessage(address, value);
+            if (_bundledActive)
+                _nativeVrcftService.SetExpression(name, value);
+            if (i == 2) leftLid = value;
+            if (i == 5) rightLid = value;
         }
 
-        if (_faceTrackingPayloadDirty)
+        if (eyes is { Length: >= 6 } && (_useDfr || _sendVrchatEyes))
         {
-            _faceTrackingPayloadDirty = false;
-            _vrchatQueue.Enqueue(_faceTrackingPayload.ToMessage());
+            // Keep the existing native eye axis convention. Dispatch latency-sensitive eye
+            // packets before the larger batch of individual face messages.
+            const float angle = 45f;
+            OscMessage[] eyeMessages =
+            [
+                new("/tracking/eye/EyesClosedAmount", 1f - Math.Clamp((leftLid + rightLid) / 2f, 0f, 1f)),
+                new("/tracking/eye/LeftRightPitchYaw", -eyes[1] * angle, eyes[3] * angle, -eyes[4] * angle, eyes[0] * angle)
+            ];
+            if (_useDfr)
+                await _dfrSendService.Send(eyeMessages, ct);
+            if (_sendVrchatEyes)
+            {
+                _facePayload?.SetEyes(eyes[0], eyes[1], leftLid, eyes[3], eyes[4], rightLid);
+                await _vrchatSendService.Send(eyeMessages, ct);
+            }
         }
 
-        if (!_vrchatQueue.IsEmpty)
+        for (var i = 0; i < faceCount; i++)
         {
-            await _vrchatSendService.Send(_vrchatQueue.ToArray(), cancellationToken);
-            _vrchatQueue.Clear();
+            var (name, address) = _face[i];
+            var settings = _calibrationService.GetExpressionSettings(name);
+            var value = Math.Clamp(face![i].Remap(settings.Lower, settings.Upper, settings.Min, settings.Max),
+                settings.Min, settings.Max);
+            messages[eyeCount + i] = new OscMessage(address, value);
+            if (_bundledActive)
+                _nativeVrcftService.SetExpression(name, value);
+            _facePayload?.SetFace(name, value);
+        }
+
+        if (_facePayload != null && (faceCount > 0 || (_sendVrchatEyes && eyeCount >= 6)))
+            await _vrchatSendService.Send(_facePayload.ToMessage(), ct);
+
+        // External OSC remains available in all output modes.
+        await _vrcftModuleSendService.Send(messages, ct);
+        if (_bundledActive)
+            await _nativeVrcftService.FlushAsync(ct);
+    }
+}
+
+/// <summary>
+/// Single-reader, latest-value handoff. Each pipeline publishes a fresh array that it never
+/// mutates. A slow consumer coalesces older frames from the same camera only, so a fast
+/// eye stream cannot displace a pending face update (or vice versa).
+/// </summary>
+internal sealed class LatestExpressions
+{
+    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _ready = new(0, 1);
+    private ProcessingLoopService.Expressions _pending;
+
+    public void Publish(ProcessingLoopService.Expressions sample)
+    {
+        if (sample.EyeExpression == null && sample.FaceExpression == null)
+            return;
+
+        lock (_gate)
+        {
+            var wake = _pending.EyeExpression == null && _pending.FaceExpression == null;
+            _pending.EyeExpression = sample.EyeExpression ?? _pending.EyeExpression;
+            _pending.FaceExpression = sample.FaceExpression ?? _pending.FaceExpression;
+            if (wake)
+                _ready.Release();
+        }
+    }
+
+    public async ValueTask<ProcessingLoopService.Expressions?> ReadAsync(int timeoutMs, CancellationToken ct)
+    {
+        if (!await _ready.WaitAsync(timeoutMs, ct))
+            return null;
+
+        lock (_gate)
+        {
+            var result = _pending;
+            _pending = default;
+            return result;
         }
     }
 }

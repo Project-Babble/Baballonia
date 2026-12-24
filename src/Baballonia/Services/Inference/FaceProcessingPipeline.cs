@@ -1,56 +1,32 @@
 ﻿using Baballonia.Services.events;
 using Baballonia.Services.Inference.Enums;
-using System;
 
 namespace Baballonia.Services.Inference;
 
 public class FaceProcessingPipeline(IFacePipelineEventBus facePipelineEventBus) : DefaultProcessingPipeline
 {
-    public float[]? RunUpdate()
+    public override float[]? RunUpdate()
     {
-        var frame = VideoSource?.GetFrame(ColorType.Gray8);
-        if(frame == null)
+        using var frame = VideoSource?.GetFrame(ColorType.Gray8);
+        if (frame == null)
             return null;
 
+        // Event handlers borrow Mats synchronously and must copy anything they retain.
         facePipelineEventBus.Publish(new FacePipelineEvents.NewFrameEvent(frame));
 
-        var transformed = ImageTransformer?.Apply(frame);
-
-        if(transformed == null)
+        using var transformed = ImageTransformer?.Apply(frame);
+        if (transformed == null)
             return null;
 
         facePipelineEventBus.Publish(new FacePipelineEvents.NewTransformedFrameEvent(transformed));
-
         if (InferenceService == null)
             return null;
 
         ImageConverter?.Convert(transformed, InferenceService.GetInputTensor());
-        transformed.Dispose();
-
-        var inferenceResult = InferenceService?.Run();
-        if(inferenceResult == null)
-            return null;
-
-        if(Filter != null)
-            inferenceResult = Filter.Filter(inferenceResult);
-
-        facePipelineEventBus.Publish(new FacePipelineEvents.NewFilteredResultEvent(inferenceResult));
-
+        var inferenceResult = RunInference();
+        if (inferenceResult != null)
+            facePipelineEventBus.Publish(new FacePipelineEvents.NewFilteredResultEvent(inferenceResult));
 
         return inferenceResult;
-    }
-
-    public void Dispose()
-    {
-        TryDisposeObject(VideoSource);
-        TryDisposeObject(ImageTransformer);
-        TryDisposeObject(ImageConverter);
-        TryDisposeObject(InferenceService);
-        TryDisposeObject(Filter);
-    }
-
-    private void TryDisposeObject(object? obj)
-    {
-        (obj as IDisposable)?.Dispose();
     }
 }

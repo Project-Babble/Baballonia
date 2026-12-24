@@ -28,66 +28,61 @@ public class DetectionStats
 public class FastCorruptionDetector(
     double threshold = 0.022669,
     bool useAdaptive = true,
-    int adaptationWindow = 100)
+    int adaptationWindow = 100) : IDisposable
 {
     private readonly double _baseThreshold = threshold;
     private double _currentThreshold = threshold;
 
     private readonly Queue<double> _recentValues = new();
+    private readonly Mat _gray = new();
+    private readonly Mat _normalized = new();
+    private readonly Mat _rowMeans = new();
+    private double[] _sortBuffer = [];
 
     private int _totalFrames;
     private int _detectedCorruptedLeft;
     private int _detectedCorruptedRight;
     private int _thresholdUpdates;
 
-    private static double CalculateRowPatternConsistency(Mat image)
+    private double CalculateRowPatternConsistency(Mat image)
     {
-        Mat gray;
-
-        if (image.Channels() == 3)
-        {
-            gray = new Mat();
-            Cv2.CvtColor(image, gray, ColorConversionCodes.BGR2GRAY);
-        }
-        else
-        {
-            gray = image.Clone();
-        }
-
-        Mat grayNorm = new Mat();
-        gray.ConvertTo(grayNorm, MatType.CV_32F, 1.0 / 255.0);
-
-        var rowMeans = new double[grayNorm.Rows];
-        for (int i = 0; i < grayNorm.Rows; i++)
-        {
-            using (var row = grayNorm.Row(i))
-            {
-                Scalar meanScalar = Cv2.Mean(row);
-                rowMeans[i] = meanScalar.Val0;
-            }
-        }
-
-        if (rowMeans.Length <= 1)
-        {
-            gray.Dispose();
-            grayNorm.Dispose();
+        if (image.Rows <= 1 || image.Cols == 0)
             return 0.0;
-        }
 
-        var diffs = new double[rowMeans.Length - 1];
-        for (int i = 0; i < diffs.Length; i++)
+        var gray = image;
+        switch (image.Channels())
         {
-            diffs[i] = rowMeans[i + 1] - rowMeans[i];
+            case 1:
+                break;
+            case 3:
+                Cv2.CvtColor(image, _gray, ColorConversionCodes.BGR2GRAY);
+                gray = _gray;
+                break;
+            default:
+                // The original Cv2.Mean(row).Val0 used the first channel for other layouts.
+                Cv2.ExtractChannel(image, _gray, 0);
+                gray = _gray;
+                break;
         }
 
-        double mean = diffs.Average();
-        double variance = diffs.Select(d => Math.Pow(d - mean, 2)).Average();
-        double standardDeviation = Math.Sqrt(variance);
+        // Keep the original float normalization and double accumulation, but reduce all
+        // rows in one OpenCV call. OpenCV reuses both output buffers at a fixed resolution.
+        gray.ConvertTo(_normalized, MatType.CV_32F, 1.0 / 255.0);
+        Cv2.Reduce(_normalized, _rowMeans, ReduceDimension.Column, ReduceTypes.Avg, MatType.CV_64F);
+        var means = _rowMeans.AsSpan<double>();
 
-        gray.Dispose();
-        grayNorm.Dispose();
+        double sum = 0;
+        for (int i = 1; i < means.Length; i++)
+            sum += means[i] - means[i - 1];
 
-        return standardDeviation;
+        double mean = sum / (means.Length - 1);
+        double squaredError = 0;
+        for (int i = 1; i < means.Length; i++)
+        {
+            var centered = means[i] - means[i - 1] - mean;
+            squaredError += centered * centered;
+        }
+        return Math.Sqrt(squaredError / (means.Length - 1));
     }
 
     private void UpdateAdaptiveThreshold(double value)
@@ -105,14 +100,18 @@ public class FastCorruptionDetector(
         if (_recentValues.Count < 20)
             return;
 
-        var values = _recentValues.ToArray();
-        Array.Sort(values);
+        if (_sortBuffer.Length < _recentValues.Count)
+            _sortBuffer = new double[Math.Min(adaptationWindow, Math.Max(128, _recentValues.Count * 2))];
+        _recentValues.CopyTo(_sortBuffer, 0);
+        var values = _sortBuffer.AsSpan(0, _recentValues.Count);
+        values.Sort();
 
         double median = values[values.Length / 2];
 
-        var absDeviations = values.Select(v => Math.Abs(v - median)).ToArray();
-        Array.Sort(absDeviations);
-        double mad = absDeviations[absDeviations.Length / 2];
+        for (int i = 0; i < values.Length; i++)
+            values[i] = Math.Abs(values[i] - median);
+        values.Sort();
+        double mad = values[values.Length / 2];
 
         double adaptiveThreshold = median + 3.0 * mad;
 
@@ -125,13 +124,23 @@ public class FastCorruptionDetector(
 
     public (bool isCorrupted, double metricValue, double thresholdUsed) IsCorrupted(Mat frame)
     {
-        double metricValue = CalculateRowPatternConsistency(frame);
+        // Decoded capture files share one detector across frames.
+        lock (_recentValues)
+        {
+            double metricValue = CalculateRowPatternConsistency(frame);
+            UpdateAdaptiveThreshold(metricValue);
+            return (metricValue > _currentThreshold, metricValue, _currentThreshold);
+        }
+    }
 
-        UpdateAdaptiveThreshold(metricValue);
-
-        bool isCorrupted = metricValue > _currentThreshold;
-
-        return (isCorrupted, metricValue, _currentThreshold);
+    public void Dispose()
+    {
+        lock (_recentValues)
+        {
+            _gray.Dispose();
+            _normalized.Dispose();
+            _rowMeans.Dispose();
+        }
     }
 
     public CorruptionResult ProcessFramePair(Mat leftFrame, Mat rightFrame)

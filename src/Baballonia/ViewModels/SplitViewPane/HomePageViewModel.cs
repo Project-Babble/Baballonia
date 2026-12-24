@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Threading;
 using Baballonia.Contracts;
 using Baballonia.Helpers;
 using Baballonia.Services;
@@ -18,9 +19,10 @@ using OpenCvSharp;
 using System;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
-using Buffer = System.Buffer;
 using Rect = Avalonia.Rect;
 
 namespace Baballonia.ViewModels.SplitViewPane;
@@ -181,140 +183,129 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             Save();
         }
 
-        public void FaceNewImageUpdateEventHandler(FacePipelineEvents.NewFrameEvent e)
+        private enum PreviewMode { Hidden, Crop, Tracking }
+
+        // Only the UI thread changes the mode. Inference reads this one snapshot instead of
+        // touching the view model's bound properties or waiting for the dispatcher.
+        private volatile PreviewMode _previewMode;
+        private bool _previewActive;
+        private long _lastPreviewTick;
+        private WriteableBitmap? _backBuffer;
+        private sealed record PreviewFrame(Mat Image, PreviewMode Mode);
+        private PreviewFrame? _pendingPreview;
+
+        public void SetPreviewActive(bool active)
         {
-            if (IsCropMode)
-                FaceImageUpdateHandler(e.image);
+            _previewActive = active;
+            RefreshPreviewMode();
         }
 
-        public void FaceNewTransformedUpdateEventHandler(FacePipelineEvents.NewTransformedFrameEvent e)
+        private void RefreshPreviewMode()
         {
-            if (!IsCropMode)
-                FaceImageUpdateHandler(e.image);
+            _previewMode = !_previewActive || !IsCameraRunning
+                ? PreviewMode.Hidden
+                : IsCropMode ? PreviewMode.Crop : PreviewMode.Tracking;
         }
 
-        private void FaceImageUpdateHandler(Mat image)
+        partial void OnIsCameraRunningChanged(bool value)
         {
-            if (image == null)
-            {
-                IsCameraRunning = false;
-                StartButtonEnabled = true;
-                StopButtonEnabled = false;
-                Bitmap = null;
+            RefreshPreviewMode();
+            if (!value)
+                ClearPreview();
+        }
+
+        public void ClearPreview()
+        {
+            Interlocked.Exchange(ref _pendingPreview, null)?.Image.Dispose();
+            _backBuffer?.Dispose();
+            _backBuffer = null;
+            var front = Bitmap;
+            Bitmap = null;
+            front?.Dispose();
+        }
+
+        public void FaceNewImageUpdateEventHandler(FacePipelineEvents.NewFrameEvent e) =>
+            QueuePreview(e.image, PreviewMode.Crop);
+
+        public void FaceNewTransformedUpdateEventHandler(FacePipelineEvents.NewTransformedFrameEvent e) =>
+            QueuePreview(e.image, PreviewMode.Tracking);
+
+        public void EyeNewImageUpdateEventHandler(EyePipelineEvents.NewFrameEvent e) =>
+            QueuePreview(e.image, PreviewMode.Crop);
+
+        public void EyeNewTransformedUpdateEventHandler(EyePipelineEvents.NewTransformedFrameEvent e) =>
+            QueuePreview(e.image, PreviewMode.Tracking);
+
+        private void QueuePreview(Mat image, PreviewMode mode)
+        {
+            if (mode != _previewMode)
                 return;
-            }
 
-            if (!IsCameraRunning)
+            // Limit only preview copies to 30 Hz. The pipeline disposes its Mat when this
+            // synchronous event returns, so copy just the requested camera now.
+            var now = Stopwatch.GetTimestamp();
+            if (now - _lastPreviewTick < Stopwatch.Frequency / 30 || image.Empty())
                 return;
+            _lastPreviewTick = now;
 
-            StartButtonEnabled = false;
-            StopButtonEnabled = true;
-
+            Mat copy;
             if (Camera == Camera.Face)
             {
-                UpdateBitmap(image);
+                copy = image.Clone();
             }
+            else if (image.Channels() == 2)
+            {
+                copy = new Mat();
+                Cv2.ExtractChannel(image, copy, Camera == Camera.Left ? 0 : 1);
+            }
+            else
+            {
+                var width = image.Width / 2;
+                if (width == 0) return;
+                var x = Camera == Camera.Left ? 0 : width;
+                using var half = new Mat(image, new OpenCvSharp.Rect(x, 0, width, image.Height));
+                copy = half.Clone();
+            }
+
+            // A nonempty slot already has a callback queued. Replace its frame rather than
+            // accumulating stale previews if the UI thread is busy.
+            var previous = Interlocked.Exchange(ref _pendingPreview, new PreviewFrame(copy, mode));
+            if (previous == null)
+                Dispatcher.UIThread.Post(PresentPreview, DispatcherPriority.Background);
+            else
+                previous.Image.Dispose();
         }
 
-        public void EyeNewImageUpdateEventHandler(EyePipelineEvents.NewFrameEvent e)
+        private void PresentPreview()
         {
-            if (IsCropMode)
-                EyeImageUpdateHandler(e.image);
-        }
+            var pending = Interlocked.Exchange(ref _pendingPreview, null);
+            if (pending == null) return;
+            using var image = pending.Image;
+            if (_previewMode != pending.Mode) return;
 
-        public void EyeNewTransformedUpdateEventHandler(EyePipelineEvents.NewTransformedFrameEvent e)
-        {
-            if (!IsCropMode)
-                EyeImageUpdateHandler(e.image);
-        }
-
-        private void EyeImageUpdateHandler(Mat image)
-        {
-            if (image == null)
+            var size = new PixelSize(image.Width, image.Height);
+            var type = image.Type();
+            if (type != MatType.CV_8UC1 && type != MatType.CV_8UC3) return;
+            var format = type == MatType.CV_8UC3 ? PixelFormats.Bgr24 : PixelFormats.Gray8;
+            if (_backBuffer == null || _backBuffer.PixelSize != size || _backBuffer.Format != format)
             {
-                IsCameraRunning = false;
-                StartButtonEnabled = true;
-                StopButtonEnabled = false;
-                Bitmap = null;
-                return;
+                _backBuffer?.Dispose();
+                _backBuffer = new WriteableBitmap(size, new Vector(96, 96), format, AlphaFormat.Opaque);
             }
 
-            if (!IsCameraRunning)
-                return;
+            CropManager.MaxSize.Height = size.Height;
+            CropManager.MaxSize.Width = size.Width;
 
-
-            var channels = image.Channels();
-            if (channels == 1)
+            using (var buffer = _backBuffer.Lock())
             {
-                var width = image.Width;
-                var height = image.Height;
-                switch (Camera)
-                {
-                    case Camera.Left:
-                    {
-                        var leftHalf = new OpenCvSharp.Rect(0, 0, width / 2, height);
-                        var leftRoi = new Mat(image, leftHalf);
-
-
-                        UpdateBitmap(leftRoi);
-                        break;
-                    }
-                    case Camera.Right:
-                    {
-                        var rightHalf = new OpenCvSharp.Rect(width / 2, 0, width / 2, height);
-                        var rightRoi = new Mat(image, rightHalf);
-                        UpdateBitmap(rightRoi);
-                        break;
-                    }
-                }
-            }
-            else if (channels == 2)
-            {
-                var images = image.Split();
-
-                if (Camera == Camera.Left)
-                    UpdateBitmap(images[0]);
-                else if (Camera == Camera.Right)
-                    UpdateBitmap(images[1]);
-            }
-        }
-
-        void UpdateBitmap(Mat image)
-        {
-            if (_bitmap is null ||
-                _bitmap.PixelSize.Width != image.Width ||
-                _bitmap.PixelSize.Height != image.Height)
-            {
-                _bitmap = new WriteableBitmap(
-                    new PixelSize(image.Width, image.Height),
-                    new Vector(96, 96),
-                    image.Channels() == 3 ? PixelFormats.Bgr24 : PixelFormats.Gray8,
-                    AlphaFormat.Opaque);
+                // Framebuffer rows may be padded even if the camera snapshot is contiguous.
+                using var target = Mat.FromPixelData(size.Height, size.Width, type, buffer.Address, buffer.RowBytes);
+                image.CopyTo(target);
             }
 
-            CropManager.MaxSize.Height = _bitmap.PixelSize.Height;
-            CropManager.MaxSize.Width = _bitmap.PixelSize.Width;
-
-            if (!image.IsContinuous()) image = image.Clone();
-
-            // scope for "using" a lock hehe...
-            {
-                using var frameBuffer = _bitmap.Lock();
-
-                var srcPtr = image.Data;
-                var destPtr = frameBuffer.Address;
-                var size = image.Rows * image.Cols * image.ElemSize();
-
-                unsafe
-                {
-                    Buffer.MemoryCopy(srcPtr.ToPointer(), destPtr.ToPointer(), size, size);
-                }
-            }
-
-            IsCameraRunning = true;
-            var tmp = Bitmap;
-            Bitmap = null;
-            Bitmap = tmp;
+            var previous = Bitmap;
+            Bitmap = _backBuffer;
+            _backBuffer = previous;
         }
 
         partial void OnFlipHorizontallyChanged(bool value)
@@ -356,6 +347,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
         partial void OnIsCropModeChanged(bool value)
         {
+            RefreshPreviewMode();
             if (value)
             {
                 CamViewMode = CamViewMode.Cropping;
@@ -483,6 +475,14 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         _ = TryStartCamerasAsync();
     }
 
+    public void SetPreviewActive(bool active)
+    {
+        if (_disposed) return;
+        FaceCamera.SetPreviewActive(active);
+        LeftCamera.SetPreviewActive(active);
+        RightCamera.SetPreviewActive(active);
+    }
+
     private void CameraControllerModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName != "ImportantSettingsProperty") return;
@@ -530,12 +530,10 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
     {
         LeftCamera.StartButtonEnabled = true;
         LeftCamera.StopButtonEnabled = false;
-        LeftCamera.Bitmap = null;
         LeftCamera.IsCameraRunning = false;
 
         RightCamera.StartButtonEnabled = true;
         RightCamera.StopButtonEnabled = false;
-        RightCamera.Bitmap = null;
         RightCamera.IsCameraRunning = false;
     }
 
@@ -544,7 +542,6 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         FaceCamera.StartButtonEnabled = true;
         FaceCamera.StopButtonEnabled = false;
 
-        FaceCamera.Bitmap = null;
         FaceCamera.IsCameraRunning = false;
     }
 
@@ -756,6 +753,8 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
     private void CleanupResources()
     {
         if (_disposed) return;
+        SetPreviewActive(false);
+        _disposed = true;
         FaceCamera.CamViewMode = CamViewMode.Tracking;
         LeftCamera.CamViewMode = CamViewMode.Tracking;
         RightCamera.CamViewMode = CamViewMode.Tracking;
@@ -774,5 +773,9 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
         _facePipelineEventBus.Unsubscribe<FacePipelineEvents.ExceptionEvent>(FacePipelineExceptionHandler);
         _eyePipelineEventBus.Unsubscribe<EyePipelineEvents.ExceptionEvent>(EyePipelineExceptionHandler);
+
+        FaceCamera.ClearPreview();
+        LeftCamera.ClearPreview();
+        RightCamera.ClearPreview();
     }
 }

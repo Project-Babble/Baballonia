@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Media;
@@ -21,6 +22,7 @@ public partial class HomePageView : ViewBase
     };
 
     private bool _isLayoutUpdating;
+    private Window? _previewWindow;
 
     private readonly IDeviceEnumerator _deviceEnumerator;
     private readonly ILocalSettingsService _localSettings;
@@ -143,6 +145,11 @@ public partial class HomePageView : ViewBase
         {
             if (DataContext is not HomePageViewModel vm) return;
 
+            _previewWindow = TopLevel.GetTopLevel(this) as Window;
+            if (_previewWindow != null)
+                _previewWindow.PropertyChanged += OnPreviewWindowChanged;
+            UpdatePreviewVisibility();
+
             SetupCropEvents(vm.LeftCamera, LeftMouthWindow);
             SetupCropEvents(vm.RightCamera, RightMouthWindow);
             SetupCropEvents(vm.FaceCamera, FaceWindow);
@@ -150,6 +157,27 @@ public partial class HomePageView : ViewBase
             vm.SelectedCalibrationTextBlock = this.Find<TextBlock>("SelectedCalibrationTextBlockColor")!;
             vm.SelectedCalibrationTextBlock.Text = Assets.Resources.Home_Eye_Calibration;
         };
+        Unloaded += (_, _) =>
+        {
+            if (_previewWindow != null)
+                _previewWindow.PropertyChanged -= OnPreviewWindowChanged;
+            _previewWindow = null;
+            (DataContext as HomePageViewModel)?.SetPreviewActive(false);
+        };
+    }
+
+    private void OnPreviewWindowChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == Window.WindowStateProperty || e.Property == IsVisibleProperty)
+            UpdatePreviewVisibility();
+    }
+
+    private void UpdatePreviewVisibility()
+    {
+        // Tracking keeps running when the desktop window is minimized or hidden in the tray.
+        var visible = _previewWindow == null ||
+                      (_previewWindow.IsVisible && _previewWindow.WindowState != WindowState.Minimized);
+        (DataContext as HomePageViewModel)?.SetPreviewActive(visible);
     }
 
     private void SetupCropEvents(HomePageViewModel.CameraControllerModel model, Image image)

@@ -2,26 +2,25 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
-using Newtonsoft.Json;
 using OpenCvSharp;
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
 namespace Baballonia.Services;
 
-public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRunner
+public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRunner, IDisposable
 {
     public Size InputSize { get; private set; }
     public int OutputSize { get; private set; }
-    public DenseTensor<float> InputTensor;
+    public DenseTensor<float> InputTensor { get; private set; }
     private ILogger _logger;
-    private string _inputName;
     private InferenceSession _session;
-    private string[] _outputExpressionNames;
-    private bool _isOldEyeModel;
-
+    private RunOptions _runOptions;
+    private string[] _inputNames;
+    private string[] _outputNames;
+    private OrtValue[] _inputs = [];
+    private OrtValue[] _outputs = [];
 
     /// <summary>
     /// Loads/reloads the ONNX model and setups the environment
@@ -33,36 +32,54 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
 
         _logger = loggerFactory.CreateLogger(this.GetType().Name + "." + Path.GetFileName(modelPath));
 
-        SessionOptions sessionOptions = SetupSessionOptions();
+        using var sessionOptions = SetupSessionOptions();
         if (useGpu)
             ConfigurePlatformSpecificGpu(sessionOptions, modelPath);
         else
             sessionOptions.AppendExecutionProvider_CPU();
 
-        _session = new InferenceSession(modelPath, sessionOptions);
-        _inputName = _session.InputMetadata.Keys.First();
-        var dimensions = _session.InputMetadata.Values.First().Dimensions;
-        InputSize = new Size(dimensions[2], dimensions[3]);
+        // Bind the same tensor memory for every frame. A runner belongs to one pipeline worker.
+        var session = new InferenceSession(modelPath, sessionOptions);
+        OrtValue? input = null;
+        OrtValue? output = null;
+        RunOptions? runOptions = null;
+        try
+        {
+            var inputInfo = session.InputMetadata.First();
+            var outputInfo = session.OutputMetadata.First();
+            var dimensions = inputInfo.Value.Dimensions;
+            var tensor = new DenseTensor<float>([1, dimensions[1], dimensions[2], dimensions[3]]);
+            input = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance,
+                tensor.Buffer, [1, dimensions[1], dimensions[2], dimensions[3]]);
+            // Both bundled models have a symbolic batch dimension and a fixed number of values.
+            // Request a runtime-sized output below for models with a dynamic expression count.
+            var shape = outputInfo.Value.Dimensions;
+            if (shape.Length == 2 && shape[0] is -1 or 1 && shape[1] > 0)
+                output = OrtValue.CreateAllocatedTensorValue(OrtAllocator.DefaultInstance,
+                    TensorElementType.Float, [1, shape[1]]);
+            runOptions = new RunOptions();
 
-        InputTensor = new DenseTensor<float>([1, dimensions[1], dimensions[2], dimensions[3]]);
-
-        InitializeModelMetadata();
+            Dispose();
+            _session = session;
+            _runOptions = runOptions;
+            _inputNames = [inputInfo.Key];
+            _outputNames = [outputInfo.Key];
+            _inputs = [input];
+            _outputs = output == null ? [] : [output];
+            InputTensor = tensor;
+            InputSize = new Size(dimensions[3], dimensions[2]);
+            OutputSize = 0;
+        }
+        catch
+        {
+            runOptions?.Dispose();
+            output?.Dispose();
+            input?.Dispose();
+            session.Dispose();
+            throw;
+        }
 
         _logger.LogInformation("{} initialization finished", modelPath);
-    }
-
-    /// <summary>
-    /// Reads and caches model metadata once during initialization
-    /// </summary>
-    private void InitializeModelMetadata()
-    {
-        _isOldEyeModel = _session.ModelMetadata.CustomMetadataMap.Count() == 0;
-
-        if (!_isOldEyeModel)
-        {
-            var metadataJson = _session.ModelMetadata.CustomMetadataMap["blendshape_names"];
-            _outputExpressionNames = JsonConvert.DeserializeObject<string[]>(metadataJson)!;
-        }
     }
 
     /// <summary>
@@ -169,8 +186,17 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         var sessionOptions = new SessionOptions();
         sessionOptions.InterOpNumThreads = 1;
         sessionOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
-        // ~3% savings worth ~6ms avg latency. Not noticeable at 60fps?
-        sessionOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+        if (Utils.IsSupportedDesktopOS)
+        {
+            // Two models can run concurrently. Avoid creating one full CPU pool per camera,
+            // but keep helpers ready between operators within a single inference pass.
+            sessionOptions.IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+            sessionOptions.AddSessionConfigEntry("session.force_spinning_stop", "1");
+        }
+        else
+        {
+            sessionOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+        }
         sessionOptions.EnableMemoryPattern = true;
         return sessionOptions;
     }
@@ -181,33 +207,31 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
     /// <returns></returns>
     public float[] Run()
     {
-        var inputs = new List<NamedOnnxValue>
+        // Consumers can retain an expression array after the next inference has started.
+        float[] output;
+        if (_outputs.Length != 0)
         {
-            NamedOnnxValue.CreateFromTensor(_inputName, InputTensor)
-        };
-
-        using var results = _session.Run(inputs);
-
-        var output = results[0].AsEnumerable<float>().ToArray();
+            _session.Run(_runOptions, _inputNames, _inputs, _outputNames, _outputs);
+            output = _outputs[0].GetTensorDataAsSpan<float>().ToArray();
+        }
+        else
+        {
+            using var results = _session.Run(_runOptions, _inputNames, _inputs, _outputNames);
+            output = results[0].GetTensorDataAsSpan<float>().ToArray();
+        }
         OutputSize = output.Length;
         return output;
     }
 
-    // Dictionary mapping eye output names to their indices
-    private static readonly Dictionary<string, int> OutputIndexMap = new()
+    public void Dispose()
     {
-        { "leftEyePitch", 0 },
-        { "leftEyeYaw", 1 },
-        { "leftEyeLid", 2 },
-        { "leftEyeWiden", 3 },
-        { "leftBrow", 4 },
-        { "rightEyePitch", 5 },
-        { "rightEyeYaw", 6 },
-        { "rightEyeLid", 7 },
-        { "rightEyeWiden", 8 },
-        { "rightBrow", 9 }
-    };
-
+        foreach (var value in _outputs) value.Dispose();
+        foreach (var value in _inputs) value.Dispose();
+        _outputs = [];
+        _inputs = [];
+        _runOptions?.Dispose();
+        _session?.Dispose();
+    }
 
     public DenseTensor<float> GetInputTensor()
     {

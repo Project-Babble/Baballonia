@@ -1,41 +1,39 @@
 ﻿using OpenCvSharp;
+using System;
 
 namespace Baballonia.Services.Inference;
 
-public class DualImageTransformer : IImageTransformer
+public class DualImageTransformer : IImageTransformer, IDisposable
 {
     public ImageTransformer LeftTransformer = new();
     public ImageTransformer RightTransformer = new();
 
+    private readonly Mat[] _eyes = [new Mat(), new Mat()];
+
+    // Borrowed until the next Apply. The model can read both planes without re-splitting the preview.
+    internal Mat LeftPlane => _eyes[0];
+    internal Mat RightPlane => _eyes[1];
 
     public Mat? Apply(Mat image)
     {
-        // Assuming the frame is wide enough to be split in half
-        var width = image.Width;
+        var halfWidth = image.Width / 2;
         var height = image.Height;
-
-        // Split the frame into left and right halves
-        var leftHalf = new Rect(0, 0, width / 2, height);
-        var rightHalf = new Rect(width / 2, 0, width / 2, height);
-
-        // Create ROIs for left and right eyes
-        using var leftRoi = new Mat(image, leftHalf);
-        using var rightRoi = new Mat(image, rightHalf);
-
-        // transform both simultaneously with same settings
-        var leftTransformed = LeftTransformer.Apply(leftRoi);
-        var rightTransformed =  RightTransformer.Apply(rightRoi);
-        if (leftTransformed == null || rightTransformed == null)
-        {
-            leftTransformed?.Dispose();
-            rightTransformed?.Dispose();
+        if (halfWidth == 0 || height == 0)
             return null;
-        }
 
-        var combined = new Mat();
-        Cv2.Merge([leftTransformed, rightTransformed], combined);
+        using var leftRoi = new Mat(image, new Rect(0, 0, halfWidth, height));
+        using var rightRoi = new Mat(image, new Rect(halfWidth, 0, halfWidth, height));
+        if (!LeftTransformer.ApplyInto(leftRoi, _eyes[0]) || !RightTransformer.ApplyInto(rightRoi, _eyes[1]))
+            return null;
 
-        return combined;
+        return ImageCollector.Merge(_eyes);
     }
 
+    public void Dispose()
+    {
+        LeftTransformer.Dispose();
+        RightTransformer.Dispose();
+        foreach (var eye in _eyes)
+            eye.Dispose();
+    }
 }

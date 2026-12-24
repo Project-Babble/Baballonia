@@ -175,4 +175,7 @@
 	  </AvaloniaResource>
 	</ItemGroup>
 
+    <ItemGroup>
+        <InternalsVisibleTo Include="Baballonia.Tests" />
+    </ItemGroup>
 </Project>

@@ -1,4 +1,4 @@
-﻿using Baballonia.Contracts;
+using Baballonia.Contracts;
 using Baballonia.Services.Inference.Filters;
 using Baballonia.Services.Inference.Models;
 using Baballonia.Services.Inference.VideoSources;
@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.IO;
 using System.Security.Cryptography;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Baballonia.Services.Inference;
@@ -34,7 +35,7 @@ public class FacePipelineManager
         InitializePipeline();
     }
 
-    public void InitializePipeline()
+    private void InitializePipeline()
     {
         _pipeline.ImageConverter = new MatToFloatTensorConverter();
         _pipeline.ImageTransformer = new ImageTransformer();
@@ -43,15 +44,28 @@ public class FacePipelineManager
         LoadFilter();
     }
 
-    public async Task LoadInferenceAsync()
+    private int _modelVersion;
+
+    public Task LoadInferenceAsync()
     {
-        var inf = await Task.Run(CreateInference);
-        _pipeline.InferenceService = inf;
+        var version = Interlocked.Increment(ref _modelVersion);
+        return Task.Run(() => LoadInference(version));
     }
 
-    public void LoadInference()
+    public void LoadInference() => LoadInference(Interlocked.Increment(ref _modelVersion));
+
+    private void LoadInference(int version)
     {
-        _pipeline.InferenceService = CreateInference();
+        // Loading ONNX can be expensive. Keep processing the previous model until the new one is ready.
+        IInferenceRunner? retired = CreateInference();
+        lock (_pipeline.SyncRoot)
+        {
+            if (!_pipeline.IsDisposed && version == Volatile.Read(ref _modelVersion))
+            {
+                (_pipeline.InferenceService, retired) = (retired, _pipeline.InferenceService);
+            }
+        }
+        (retired as IDisposable)?.Dispose();
     }
 
     public DefaultInferenceRunner CreateInference()
@@ -67,7 +81,10 @@ public class FacePipelineManager
         var speedCutoff = _localSettings.ReadSetting<float>("AppSettings_OneEuroSpeedCutoff");
 
         if (!enabled)
+        {
+            SetFilter(null);
             return;
+        }
 
         var faceArray = new float[Utils.FaceRawExpressions];
         var faceFilter = new OneEuroFilter(
@@ -76,63 +93,78 @@ public class FacePipelineManager
             beta: speedCutoff
         );
 
-        _pipeline.Filter = faceFilter;
+        SetFilter(faceFilter);
     }
 
-    public void StopCamera()
-    {
-        _pipeline.VideoSource?.Dispose();
-        _pipeline.VideoSource = null;
-    }
+    private int _cameraVersion;
 
-    public void SetVideoSource(IVideoSource videoSource)
+    public void StopCamera() => SetVideoSource(null);
+
+    public void SetVideoSource(IVideoSource? videoSource)
     {
-        _pipeline.VideoSource = videoSource;
+        IVideoSource? previous;
+        lock (_pipeline.SyncRoot)
+        {
+            _cameraVersion++;
+            previous = _pipeline.VideoSource;
+            if (ReferenceEquals(previous, videoSource)) return;
+            _pipeline.VideoSource = videoSource;
+        }
+        previous?.Dispose();
     }
 
     public void SetTransformation(CameraSettings cameraSettings)
     {
-        if (_pipeline.ImageTransformer is ImageTransformer dualImageTransformer)
+        lock (_pipeline.SyncRoot)
         {
-            dualImageTransformer.Transformation = cameraSettings;
+            if (_pipeline.ImageTransformer is ImageTransformer transformer)
+                transformer.Transformation = cameraSettings;
         }
     }
 
-    public async Task<bool> StartVideoSource(string cameraAddress, string preferredBackend)
-    {
-        if (string.IsNullOrEmpty(cameraAddress))
-            return false;
+    public Task<bool> TryStartIfNotRunning(string cameraAddress, string preferredBackend) =>
+        StartCamera(cameraAddress, preferredBackend, onlyIfStopped: true);
 
-        if (_pipeline.VideoSource != null)
+    public Task<bool> StartVideoSource(string cameraAddress, string preferredBackend) =>
+        StartCamera(cameraAddress, preferredBackend, onlyIfStopped: false);
+
+    private async Task<bool> StartCamera(string address, string backend, bool onlyIfStopped)
+    {
+        int version;
+        IVideoSource? previous;
+        lock (_pipeline.SyncRoot)
         {
-            _pipeline.VideoSource.Dispose();
+            if (_pipeline.IsDisposed) return false;
+            previous = _pipeline.VideoSource;
+            if (onlyIfStopped && previous != null) return true;
+            if (string.IsNullOrEmpty(address)) return false;
+            version = ++_cameraVersion;
             _pipeline.VideoSource = null;
         }
 
-        SingleCameraSource cam;
-        if (string.IsNullOrEmpty(preferredBackend))
-            cam = await _singleCameraSourceFactory.CreateStart(cameraAddress);
-        else
-            cam = await _singleCameraSourceFactory.CreateStart(cameraAddress, preferredBackend);
+        previous?.Dispose();
+        var camera = string.IsNullOrEmpty(backend)
+            ? await _singleCameraSourceFactory.CreateStart(address)
+            : await _singleCameraSourceFactory.CreateStart(address, backend);
+        if (camera == null) return false;
 
-        if (cam == null)
-            return false;
-
-        _pipeline.VideoSource = cam;
-        return true;
-    }
-
-    public async Task<bool> TryStartIfNotRunning(string cameraAddress, string preferredBackend)
-    {
-        if (_pipeline.VideoSource != null)
-            return true;
-
-        return await StartVideoSource(cameraAddress, preferredBackend);
+        lock (_pipeline.SyncRoot)
+        {
+            // Stop or another open may have superseded this request during the device handshake.
+            if (!_pipeline.IsDisposed && version == _cameraVersion)
+            {
+                _pipeline.VideoSource = camera;
+                return true;
+            }
+        }
+        camera.Dispose();
+        return false;
     }
 
     public void SetFilter(IFilter? filter)
     {
-        _pipeline.Filter = filter;
+        lock (_pipeline.SyncRoot)
+            _pipeline.Filter = filter;
     }
 
     public static string GenerateMD5(string filepath)

@@ -1,48 +1,80 @@
 ﻿using OpenCvSharp;
-using System.Collections.Generic;
-using System.Linq;
+using System;
 
 namespace Baballonia.Services.Inference;
 
-public class ImageCollector : IImageTransformer
+public sealed class ImageCollector : IImageTransformer, IDisposable
 {
-    private Queue<Mat> ImageQueue = new();
+    private const int HistoryLength = 4;
+    private readonly Mat[] _planes = new Mat[HistoryLength * 2];
+    private int _frames;
+
+    public ImageCollector()
+    {
+        for (int i = 0; i < _planes.Length; i++)
+            _planes[i] = new Mat();
+    }
+
     public Mat? Apply(Mat image)
     {
-        Mat[] split = image.Split();
-        foreach (var mat in split)
+        var planes = CollectPlanes(image);
+        return planes == null ? null : Merge(planes);
+    }
+
+    // The stable model consumes four pairs, newest first, right before left.
+    // These planes stay owned by the collector and are reused on the next call.
+    internal Mat[]? CollectPlanes(Mat image)
+    {
+        var right = _planes[^2];
+        var left = _planes[^1];
+        Cv2.ExtractChannel(image, right, 1);
+        Cv2.ExtractChannel(image, left, 0);
+        return CollectPlanes(left, right);
+    }
+
+    internal Mat[]? CollectPlanes(Mat leftSource, Mat rightSource)
+    {
+        if (_frames != 0 && leftSource.Size() != _planes[0].Size())
+            Reset();
+
+        var right = _planes[^2];
+        var left = _planes[^1];
+        Cv2.EqualizeHist(rightSource, right);
+        Cv2.EqualizeHist(leftSource, left);
+        Array.Copy(_planes, 0, _planes, 2, _planes.Length - 2);
+        _planes[0] = right;
+        _planes[1] = left;
+
+        // Preserve the original warm-up: first inference uses frames 5, 4, 3 and 2.
+        if (_frames < HistoryLength)
         {
-            Cv2.EqualizeHist(mat, mat);
-        }
-
-        Mat merged = new Mat();
-        // swap left and right because inference requires them in that way
-        Cv2.Merge(split.Reverse().ToArray(), merged);
-
-        ImageQueue.Enqueue(merged);
-
-        if (ImageQueue.Count < 5)
+            _frames++;
             return null;
-
-        var removed = ImageQueue.Dequeue();
-        removed.Dispose();
-
-        // feed the most recent matrix here at the start
-        var last4 = ImageQueue.Skip(ImageQueue.Count - 4).Take(4).Reverse().ToArray();
-
-        var channels = new List<Mat>();
-        foreach (var m in last4)
-        {
-            Mat[] splitChannels = Cv2.Split(m);
-            channels.AddRange(splitChannels);
         }
 
-        Mat octoMatrix = new Mat();
-        Cv2.Merge(channels.ToArray(), octoMatrix);
+        return _planes;
+    }
 
-        foreach (var channel in channels)
-            channel.Dispose();
+    internal static Mat Merge(Mat[] planes)
+    {
+        var merged = new Mat();
+        try
+        {
+            Cv2.Merge(planes, merged);
+            return merged;
+        }
+        catch
+        {
+            merged.Dispose();
+            throw;
+        }
+    }
 
-        return octoMatrix;
+    internal void Reset() => _frames = 0;
+
+    public void Dispose()
+    {
+        foreach (var plane in _planes)
+            plane.Dispose();
     }
 }

@@ -1,4 +1,4 @@
-﻿using Baballonia.Contracts;
+using Baballonia.Contracts;
 using Baballonia.Services.Inference;
 using Baballonia.Services.Inference.Filters;
 using Baballonia.Services.Inference.Models;
@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Baballonia.Services;
@@ -38,8 +39,7 @@ public class EyePipelineManager
         InitializePipeline();
     }
 
-
-    public void InitializePipeline()
+    private void InitializePipeline()
     {
         _pipeline.ImageConverter = new MatToFloatTensorConverter();
         var dualTransformer = new DualImageTransformer();
@@ -52,10 +52,28 @@ public class EyePipelineManager
         LoadEyeStabilization();
     }
 
-    public async Task LoadInferenceAsync()
+    private int _modelVersion;
+
+    public Task LoadInferenceAsync()
     {
-        var inf = await Task.Run(CreateInference);
-        _pipeline.InferenceService = inf;
+        var version = Interlocked.Increment(ref _modelVersion);
+        return Task.Run(() => LoadInference(version));
+    }
+
+    public void LoadInference() => LoadInference(Interlocked.Increment(ref _modelVersion));
+
+    private void LoadInference(int version)
+    {
+        // Loading ONNX can be expensive. Keep processing the previous model until the new one is ready.
+        IInferenceRunner? retired = CreateInference();
+        lock (_pipeline.SyncRoot)
+        {
+            if (!_pipeline.IsDisposed && version == Volatile.Read(ref _modelVersion))
+            {
+                (_pipeline.InferenceService, retired) = (retired, _pipeline.InferenceService);
+            }
+        }
+        (retired as IDisposable)?.Dispose();
     }
 
     private DefaultInferenceRunner CreateInference()
@@ -86,12 +104,6 @@ public class EyePipelineManager
         return _inferenceFactory.Create(eyeModelPath);
     }
 
-
-    public void LoadInference()
-    {
-        _pipeline.InferenceService = CreateInference();
-    }
-
     public void LoadFilter()
     {
         var enabled = _localSettings.ReadSetting<bool>("AppSettings_OneEuroEnabled");
@@ -99,7 +111,10 @@ public class EyePipelineManager
         var speedCutoff = _localSettings.ReadSetting<float>("AppSettings_OneEuroSpeedCutoff");
 
         if (!enabled)
+        {
+            SetFilter(null);
             return;
+        }
 
         var eyeArray = new float[Utils.EyeRawExpressions];
         var eyeFilter = new OneEuroFilter(
@@ -108,239 +123,184 @@ public class EyePipelineManager
             beta: speedCutoff
         );
 
-        _pipeline.Filter = eyeFilter;
+        SetFilter(eyeFilter);
     }
 
     public void LoadEyeStabilization()
     {
         var stabilizeEyes = _localSettings.ReadSetting<bool>("AppSettings_StabilizeEyes", true);
-        _pipeline.StabilizeEyes = stabilizeEyes;
+        lock (_pipeline.SyncRoot)
+            _pipeline.StabilizeEyes = stabilizeEyes;
     }
 
     public void SetLeftTransformation(CameraSettings cameraSettings)
     {
-        if (_pipeline.ImageTransformer is DualImageTransformer dualImageTransformer)
+        lock (_pipeline.SyncRoot)
         {
-            dualImageTransformer.LeftTransformer.Transformation = cameraSettings;
+            if (_pipeline.ImageTransformer is DualImageTransformer dual)
+                dual.LeftTransformer.Transformation = cameraSettings;
         }
     }
     public void SetRightTransformation(CameraSettings cameraSettings)
     {
-        if (_pipeline.ImageTransformer is DualImageTransformer dualImageTransformer)
+        lock (_pipeline.SyncRoot)
         {
-            dualImageTransformer.RightTransformer.Transformation = cameraSettings;
+            if (_pipeline.ImageTransformer is DualImageTransformer dual)
+                dual.RightTransformer.Transformation = cameraSettings;
         }
     }
 
-    public async Task<bool> StartLeftVideoSource(string cameraAddress, string preferredBackend)
+    private int _leftVersion;
+    private int _rightVersion;
+
+    public Task<bool> StartLeftVideoSource(string cameraAddress, string preferredBackend) =>
+        StartCamera(cameraAddress, preferredBackend, left: true, onlyIfStopped: false);
+
+    public Task<bool> StartRightVideoSource(string cameraAddress, string preferredBackend) =>
+        StartCamera(cameraAddress, preferredBackend, left: false, onlyIfStopped: false);
+
+    public Task<bool> TryStartLeftIfNotRunning(string cameraAddress, string preferredBackend) =>
+        StartCamera(cameraAddress, preferredBackend, left: true, onlyIfStopped: true);
+
+    public Task<bool> TryStartRightIfNotRunning(string cameraAddress, string preferredBackend) =>
+        StartCamera(cameraAddress, preferredBackend, left: false, onlyIfStopped: true);
+
+    private async Task<bool> StartCamera(string address, string backend, bool left, bool onlyIfStopped)
     {
-        if (string.IsNullOrEmpty(cameraAddress))
-            return false;
-
-        if (_pipeline.VideoSource == null)
+        int version;
+        IVideoSource? previous;
+        bool shared;
+        lock (_pipeline.SyncRoot)
         {
-            SingleCameraSource cam;
-            if (string.IsNullOrEmpty(preferredBackend))
-                cam = await _singleCameraSourceFactory.CreateStart(cameraAddress);
-            else
-                cam = await _singleCameraSourceFactory.CreateStart(cameraAddress, preferredBackend);
+            if (_pipeline.IsDisposed) return false;
+            var current = left ? _currentLeftAddress : _currentRightAddress;
+            if (current != null && (onlyIfStopped || current == address)) return true;
+            if (string.IsNullOrEmpty(address)) return false;
 
-            if (cam == null)
-                return false;
-
-            var source = new DualCameraSource();
-            source.LeftCam = cam;
-            _pipeline.VideoSource = source;
-            _currentLeftAddress = cameraAddress;
-            return true;
+            previous = DetachCamera(left);
+            version = left ? _leftVersion : _rightVersion;
+            shared = address == (left ? _currentRightAddress : _currentLeftAddress);
+            if (shared)
+            {
+                // Both eyes use the same physical device. Transfer ownership of its wide frame
+                // to the single source instead of opening the same camera twice.
+                var dual = (DualCameraSource)_pipeline.VideoSource!;
+                _pipeline.VideoSource = left ? dual.RightCam : dual.LeftCam;
+                dual.LeftCam = dual.RightCam = null;
+                dual.Dispose();
+                _currentLeftAddress = _currentRightAddress = address;
+            }
         }
 
-        if (_pipeline.VideoSource is DualCameraSource dualCameraSource)
-            if (cameraAddress == _currentRightAddress && _currentRightAddress != null)
+        previous?.Dispose();
+        if (shared) return true;
+
+        var camera = string.IsNullOrEmpty(backend)
+            ? await _singleCameraSourceFactory.CreateStart(address)
+            : await _singleCameraSourceFactory.CreateStart(address, backend);
+        if (camera == null) return false;
+
+        lock (_pipeline.SyncRoot)
+        {
+            // Re-read the other eye after opening. It may have changed during the handshake.
+            if (!_pipeline.IsDisposed && version == (left ? _leftVersion : _rightVersion))
             {
-                var tmp = dualCameraSource.RightCam;
-                _pipeline.VideoSource = tmp;
-                _currentLeftAddress = cameraAddress;
-                return true;
-            }
-            else
-            {
-                if (dualCameraSource.LeftCam != null)
+                var dual = _pipeline.VideoSource as DualCameraSource ?? new DualCameraSource();
+                if (left)
                 {
-                    dualCameraSource.LeftCam.Dispose();
-                    dualCameraSource.LeftCam = null;
+                    dual.LeftCam = camera;
+                    _currentLeftAddress = address;
+                }
+                else
+                {
+                    dual.RightCam = camera;
+                    _currentRightAddress = address;
                 }
 
-                var cam = await _singleCameraSourceFactory.CreateStart(cameraAddress, preferredBackend);
-                if (cam == null)
-                    return false;
-                dualCameraSource.LeftCam = cam;
-                _currentLeftAddress = cameraAddress;
+                _pipeline.ResetHistory();
+                _pipeline.VideoSource = dual;
                 return true;
             }
-
-        if (_pipeline.VideoSource is SingleCameraSource singleCameraSource)
-        {
-            if (_currentLeftAddress == cameraAddress && _currentLeftAddress != null)
-                return true;
-
-            var cam = await _singleCameraSourceFactory.CreateStart(cameraAddress, preferredBackend);
-            if (cam == null)
-                return false;
-
-            var tmp = singleCameraSource;
-            _pipeline.VideoSource = null;
-            var source = new DualCameraSource();
-            source.LeftCam = cam;
-            source.RightCam = tmp;
-
-            _currentLeftAddress = cameraAddress;
-            return true;
         }
-
-        return true;
+        camera.Dispose();
+        return false;
     }
 
-    public async Task<bool> StartRightVideoSource(string cameraAddress, string preferredBackend)
+    // Called under SyncRoot. Dispose detached cameras outside the lock so the other eye can keep running.
+    private IVideoSource? DetachCamera(bool left)
     {
-        if (string.IsNullOrEmpty(cameraAddress))
-            return false;
+        var source = _pipeline.VideoSource;
+        if (left) _leftVersion++;
+        else _rightVersion++;
 
-        if (_pipeline.VideoSource == null)
+        if (source == null) return null;
+        _pipeline.ResetHistory();
+        if (source is DualCameraSource dual)
         {
-            SingleCameraSource cam;
-            if (string.IsNullOrEmpty(preferredBackend))
-                cam = await _singleCameraSourceFactory.CreateStart(cameraAddress);
-            else
-                cam = await _singleCameraSourceFactory.CreateStart(cameraAddress, preferredBackend);
-
-            if (cam == null)
-                return false;
-
-            var source = new DualCameraSource();
-            source.RightCam = cam;
-            _pipeline.VideoSource = source;
-            _currentRightAddress = cameraAddress;
-            return true;
-        }
-
-        if (_pipeline.VideoSource is DualCameraSource dualCameraSource)
-            if (cameraAddress == _currentLeftAddress && _currentLeftAddress != null)
+            var detached = left ? dual.LeftCam : dual.RightCam;
+            if (left)
             {
-                var tmp = dualCameraSource.LeftCam;
-                _pipeline.VideoSource = tmp;
-                _currentRightAddress = cameraAddress;
-                return true;
+                _currentLeftAddress = null;
+                dual.LeftCam = null;
             }
             else
             {
-                if (dualCameraSource.RightCam != null)
-                {
-                    dualCameraSource.RightCam.Dispose();
-                    dualCameraSource.RightCam = null;
-                }
-
-                var cam = await _singleCameraSourceFactory.CreateStart(cameraAddress, preferredBackend);
-                if (cam == null)
-                    return false;
-                dualCameraSource.RightCam = cam;
-                _currentRightAddress = cameraAddress;
-                return true;
+                _currentRightAddress = null;
+                dual.RightCam = null;
             }
 
-        if (_pipeline.VideoSource is SingleCameraSource singleCameraSource)
-        {
-            if (_currentRightAddress == cameraAddress && _currentRightAddress != null)
-                return true;
-
-            var cam = await _singleCameraSourceFactory.CreateStart(cameraAddress, preferredBackend);
-            if (cam == null)
-                return false;
-
-            var tmp = singleCameraSource;
-            _pipeline.VideoSource = null;
-            var source = new DualCameraSource();
-            source.RightCam = cam;
-            source.LeftCam = tmp;
-
-            _currentRightAddress = cameraAddress;
-            return true;
+            if (dual.LeftCam == null && dual.RightCam == null)
+            {
+                _pipeline.VideoSource = null;
+                dual.Dispose();
+            }
+            else
+            {
+                _pipeline.VideoSource = dual;
+            }
+            return detached;
         }
 
-        return true;
+        _currentLeftAddress = _currentRightAddress = null;
+        _pipeline.VideoSource = null;
+        return source;
     }
 
-    public async Task<bool> TryStartLeftIfNotRunning(string cameraAddress, string preferredBackend)
-    {
-        switch (_pipeline.VideoSource)
-        {
-            case SingleCameraSource singleCameraSource:
-            case DualCameraSource { LeftCam: not null }:
-                return true;
-            default:
-                return await StartLeftVideoSource(cameraAddress, preferredBackend);
-        }
-    }
-    public async Task<bool> TryStartRightIfNotRunning(string cameraAddress, string preferredBackend)
-    {
-        switch (_pipeline.VideoSource)
-        {
-            case SingleCameraSource singleCameraSource:
-            case DualCameraSource { RightCam: not null }:
-                return true;
-            default:
-                return await StartRightVideoSource(cameraAddress, preferredBackend);
-        }
-    }
-    public void StopLeftCamera()
-    {
-        _currentLeftAddress = null;
-        if (_pipeline.VideoSource is DualCameraSource dualCameraSource)
-        {
-            dualCameraSource.LeftCam?.Dispose();
-            dualCameraSource.LeftCam = null;
-        }
+    public void StopLeftCamera() => StopCamera(left: true);
+    public void StopRightCamera() => StopCamera(left: false);
 
-        if (_pipeline.VideoSource is SingleCameraSource singleCameraSource)
-        {
-            singleCameraSource.Dispose();
-            _pipeline.VideoSource = null;
-            _currentRightAddress = null;
-        }
-    }
-
-    public void StopRightCamera()
+    private void StopCamera(bool left)
     {
-        _currentRightAddress = null;
-        if (_pipeline.VideoSource is DualCameraSource dualCameraSource)
-        {
-            dualCameraSource.RightCam?.Dispose();
-            dualCameraSource.RightCam = null;
-        }
-
-        if (_pipeline.VideoSource is SingleCameraSource singleCameraSource)
-        {
-            singleCameraSource.Dispose();
-            _pipeline.VideoSource = null;
-            _currentLeftAddress = null;
-        }
+        IVideoSource? detached;
+        lock (_pipeline.SyncRoot)
+            detached = DetachCamera(left);
+        detached?.Dispose();
     }
 
     public void StopAllCameras()
     {
-        _currentRightAddress = null;
-        _currentLeftAddress = null;
-        _pipeline.VideoSource?.Dispose();
-        _pipeline.VideoSource = null;
+        IVideoSource? previous;
+        lock (_pipeline.SyncRoot)
+        {
+            _leftVersion++;
+            _rightVersion++;
+            _currentRightAddress = _currentLeftAddress = null;
+            previous = _pipeline.VideoSource;
+            _pipeline.VideoSource = null;
+            _pipeline.ResetHistory();
+        }
+        previous?.Dispose();
     }
 
     public bool IsUsingSameCamera()
     {
-        return _currentLeftAddress == _currentRightAddress && _currentLeftAddress != null;
+        lock (_pipeline.SyncRoot)
+            return _currentLeftAddress == _currentRightAddress && _currentLeftAddress != null;
     }
 
     public void SetFilter(IFilter? filter)
     {
-        _pipeline.Filter = filter;
+        lock (_pipeline.SyncRoot)
+            _pipeline.Filter = filter;
     }
 }
