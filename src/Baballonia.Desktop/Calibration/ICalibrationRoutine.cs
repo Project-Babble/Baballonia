@@ -9,7 +9,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -77,24 +76,28 @@ public abstract class PositionalAwareCaptureStep(string name, uint flags, TimeSp
 
     protected PositionalBinCollector PositionalBinCollector = new(flags);
     protected TaskCompletionSource Token = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    protected bool ShouldCollect = false;
+    // The pipeline thread may still be encoding and labeling a frame when
+    // the overlay reports completion. Finish it before flushing the capture.
+    protected readonly Lock FrameLock = new();
+    protected bool ShouldCollect;
     protected TimeSpan TimeToTun = time;
 
     public abstract Task ExecuteAsync(OverlayMessageDispatcher dispatcher, CancellationToken ct);
 
     public override void OnHmdPositionalData(HmdPositionalDataPacket positionalData)
     {
-        if (!ShouldCollect)
-            return;
-        PositionalBinCollector.UpdatePositionalData(positionalData);
+        lock (FrameLock)
+        {
+            if (ShouldCollect) PositionalBinCollector.UpdatePositionalData(positionalData);
+        }
     }
 
     public virtual void OnNewEyeFrame(EyePipelineEvents.NewTransformedFrameEvent frame)
     {
-        if (!ShouldCollect)
-            return;
-
-        CollectFrame(frame.image);
+        lock (FrameLock)
+        {
+            if (ShouldCollect && !frame.HasStaleEye) CollectFrame(frame.image);
+        }
     }
 
     protected Frame? CollectFrame(Mat image)
@@ -113,12 +116,12 @@ public abstract class PositionalAwareCaptureStep(string name, uint flags, TimeSp
 
     protected void StartCollecting()
     {
-        ShouldCollect = true;
+        lock (FrameLock) ShouldCollect = true;
     }
 
     protected void StopCollecting()
     {
-        ShouldCollect = false;
+        lock (FrameLock) ShouldCollect = false;
     }
 
     protected Task WaitForRoutineFinishAsync(CancellationToken ct) =>
@@ -142,24 +145,27 @@ public abstract class BaseCaptureStep(string name, uint flags, TimeSpan time) : 
 
     protected BinCollector BinCollector = new(flags);
     protected TaskCompletionSource Token = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    protected bool ShouldCollect = false;
+    private readonly Lock _frameLock = new();
+    private bool _shouldCollect;
     protected TimeSpan TimeToTun = time;
 
     public abstract Task ExecuteAsync(OverlayMessageDispatcher dispatcher, CancellationToken ct);
 
     public virtual void OnNewEyeFrame(EyePipelineEvents.NewTransformedFrameEvent frame)
     {
-        if (!ShouldCollect)
-            return;
+        lock (_frameLock)
+        {
+            if (!_shouldCollect || frame.HasStaleEye) return;
 
-        var images = frame.image.Split();
-        try
-        {
-            AddFrame(images);
-        }
-        finally
-        {
-            foreach (var channel in images) channel.Dispose();
+            var images = frame.image.Split();
+            try
+            {
+                AddFrame(images);
+            }
+            finally
+            {
+                foreach (var channel in images) channel.Dispose();
+            }
         }
     }
 
@@ -170,12 +176,12 @@ public abstract class BaseCaptureStep(string name, uint flags, TimeSpan time) : 
 
     protected void StartCollecting()
     {
-        ShouldCollect = true;
+        lock (_frameLock) _shouldCollect = true;
     }
 
     protected void StopCollecting()
     {
-        ShouldCollect = false;
+        lock (_frameLock) _shouldCollect = false;
     }
 
     protected Task WaitForRoutineFinishAsync(CancellationToken ct) =>
@@ -198,7 +204,7 @@ public class GazeCaptureStep(IEyePipelineEventBus bus, TimeSpan time) : BasePosi
     CaptureFlags.FLAG_VERSION_BIT1 |
     CaptureFlags.FLAG_ROUTINE_BIT1, time)
 {
-    private Stopwatch _posDataTimer = new();
+    private readonly Stopwatch _posDataTimer = new();
     private readonly TimeSpan _posDataTimeout = TimeSpan.FromSeconds(0.2);
 
     public GazeCaptureStep(IEyePipelineEventBus bus) : this(bus, TimeSpan.FromSeconds(120))
@@ -207,19 +213,24 @@ public class GazeCaptureStep(IEyePipelineEventBus bus, TimeSpan time) : BasePosi
 
     public override void OnHmdPositionalData(HmdPositionalDataPacket positionalData)
     {
-        if (!ShouldCollect)
-            return;
-
-        PositionalBinCollector.UpdatePositionalData(positionalData);
-        _posDataTimer.Restart();
+        lock (FrameLock)
+        {
+            if (!ShouldCollect) return;
+            PositionalBinCollector.UpdatePositionalData(positionalData);
+            _posDataTimer.Restart();
+        }
     }
 
     public override void OnNewEyeFrame(EyePipelineEvents.NewTransformedFrameEvent frame)
     {
-        if (!ShouldCollect)
-            return;
-        if (_posDataTimer.Elapsed <= _posDataTimeout)
+        lock (FrameLock)
         {
+            if (!ShouldCollect || frame.HasStaleEye) return;
+            if (!_posDataTimer.IsRunning || _posDataTimer.Elapsed > _posDataTimeout)
+            {
+                PositionalBinCollector.OnCameraFrame();
+                return;
+            }
             var f = CollectFrame(frame.image);
             if (f is not null)
             {
@@ -366,15 +377,33 @@ public class MergeBinsStep(params string[] binNames) : ICalibrationStep
 
     public Task ExecuteAsync(OverlayMessageDispatcher dispatcher, CancellationToken ct)
     {
-        MergeBins("user_cal.bin", binNames);
+        MergeBins("user_cal.bin", binNames, ct);
         return Task.CompletedTask;
     }
 
-    private static void MergeBins(string result, params string[] inputs)
+    internal static void MergeBins(string result, string[] inputs, CancellationToken ct)
     {
-        var resultPath = Path.Combine(Utils.ModelDataDirectory, result);
-        var inputPaths = inputs.Select(i => Path.Combine(Utils.ModelDataDirectory, i)).ToArray();
-        CaptureBin.IO.CaptureBin.Concatenate(resultPath, inputPaths);
+        EyeCaptureFile.Save(result, ReadInputs());
+
+        IEnumerable<Frame> ReadInputs()
+        {
+            foreach (var input in inputs)
+            {
+                var path = Path.Combine(Utils.ModelDataDirectory, input);
+                var blink = Path.GetFileName(path) == "blink.bin";
+                var hasFrames = false;
+                foreach (var frame in CaptureBin.IO.CaptureBin.ReadCompleteFrames(path))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    // Older quick and blink-only routines marked closed eyes as
+                    // gaze targets. Correct reused samples only in the merged file.
+                    if (blink) frame.Header.RoutineState &= ~CaptureFlags.FLAG_ROUTINE_BIT1;
+                    hasFrames = true;
+                    yield return frame;
+                }
+                if (!hasFrames) throw new InvalidDataException(Assets.Resources.Home_Face_Capture_Camera_Not_Running);
+            }
+        }
     }
 }
 
@@ -383,6 +412,10 @@ public class EyeCalibration(
     ITrainerService trainer,
     IEyePipelineEventBus eyePipelineEventBus)
 {
+    private BaseEyeCaptureStep BlinkStep() => eyeCaptureStepFactory.Create("blink",
+        CaptureFlags.FLAG_GOOD_DATA | CaptureFlags.FLAG_IN_MOVEMENT | CaptureFlags.FLAG_VERSION_BIT1,
+        TimeSpan.FromSeconds(20), lid: 0);
+
     public IEnumerable<ICalibrationStep> BasicAllCalibration()
     {
         List<ICalibrationStep> steps =
@@ -390,12 +423,7 @@ public class EyeCalibration(
             new BaseTutorialStep("gazetutorial"),
             new GazeCaptureStep(eyePipelineEventBus),
             new BaseTutorialStep("blinktutorial", TimeSpan.FromSeconds(10)),
-            eyeCaptureStepFactory.Create("blink",
-                CaptureFlags.FLAG_GOOD_DATA |
-                CaptureFlags.FLAG_IN_MOVEMENT |
-                CaptureFlags.FLAG_VERSION_BIT1,
-                TimeSpan.FromSeconds(20), lid: 0
-            ),
+            BlinkStep(),
 
             // new BaseTutorialStep("widentutorial", TimeSpan.FromSeconds(10)),
             // eyeCaptureStepFactory.Create("widen",
@@ -429,13 +457,7 @@ public class EyeCalibration(
             new BaseTutorialStep("gazetutorialshort", TimeSpan.FromSeconds(5)),
             new GazeCaptureStep(eyePipelineEventBus, TimeSpan.FromSeconds(10)),
             new BaseTutorialStep("blinktutorial", TimeSpan.FromSeconds(4)),
-            eyeCaptureStepFactory.Create("blink",
-                CaptureFlags.FLAG_GOOD_DATA |
-                CaptureFlags.FLAG_IN_MOVEMENT |
-                CaptureFlags.FLAG_VERSION_BIT1 |
-                CaptureFlags.FLAG_ROUTINE_BIT1,
-                TimeSpan.FromSeconds(20)
-            ),
+            BlinkStep(),
 
             //new BaseTutorialStep("widentutorial", TimeSpan.FromSeconds(4)),
             //eyeCaptureStepFactory.Create("widen",
@@ -480,13 +502,7 @@ public class EyeCalibration(
         List<ICalibrationStep> steps =
         [
             new BaseTutorialStep("blinktutorial", TimeSpan.FromSeconds(4)),
-            eyeCaptureStepFactory.Create("blink",
-                CaptureFlags.FLAG_GOOD_DATA |
-                CaptureFlags.FLAG_IN_MOVEMENT |
-                CaptureFlags.FLAG_VERSION_BIT1 |
-                CaptureFlags.FLAG_ROUTINE_BIT1,
-                TimeSpan.FromSeconds(20)
-            ),
+            BlinkStep(),
 
             new MergeBinsStep("gaze.bin", "blink.bin"),
             new TrainerCalibrationStep(trainer),

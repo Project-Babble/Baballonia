@@ -13,6 +13,9 @@ public class DualCameraSource : IVideoSource
     private IVideoSource? _right;
     private Mat? _lastLeft;
     private Mat? _lastRight;
+    private const int MaxCalibrationSkewMs = 200; // Same age limit as the gaze pose.
+    private long _leftTick, _rightTick;
+    internal bool HasStaleEye { get; private set; }
     private WaitHandle[] _leftHandles = [];
     private WaitHandle[] _rightHandles = [];
     private WaitHandle[] _handles = [];
@@ -71,6 +74,13 @@ public class DualCameraSource : IVideoSource
 
             var left = _lastLeft;
             var right = _lastRight;
+            // Keep live tracking responsive when one reader stalls, but don't
+            // train on a repeated or frozen eye as if it were a new pair.
+            var now = Environment.TickCount64;
+            if (freshLeft) _leftTick = now;
+            if (freshRight) _rightTick = now;
+            HasStaleEye = _left != null && _right != null &&
+                (left == null || right == null || now - Math.Min(_leftTick, _rightTick) > MaxCalibrationSkewMs);
             if (left == null || right == null)
             {
                 // Copy the available eye twice in one call. Keep it only if the other

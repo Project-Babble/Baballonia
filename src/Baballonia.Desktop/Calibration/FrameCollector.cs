@@ -8,10 +8,48 @@ using System.Threading;
 
 namespace Baballonia.Desktop.Calibration;
 
+internal static class EyeCaptureFile
+{
+    public static readonly TimeSpan CameraTimeout = TimeSpan.FromSeconds(3);
+
+    public static void SaveCapture(string path, List<Frame> frames, ulong lastCameraFrame)
+    {
+        // A camera can stop after the first sample, particularly during the
+        // final blink step. Don't train on a disconnected, partial capture.
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (frames.Count == 0 || now - (long)lastCameraFrame > CameraTimeout.TotalMilliseconds)
+            throw new InvalidDataException(Assets.Resources.Home_Face_Capture_Camera_Not_Running);
+        Save(path, frames);
+    }
+
+    // Gaze-only and blink-only calibration reuse an earlier capture. Keep the
+    // previous file intact until the replacement has been written successfully.
+    public static void Save(string path, IEnumerable<Frame> frames)
+    {
+        var destination = Path.Combine(Utils.ModelDataDirectory, path);
+        var temporary = destination + "." + Path.GetRandomFileName();
+        try
+        {
+            CaptureBin.IO.CaptureBin.WriteAll(temporary, frames);
+            if (new FileInfo(temporary).Length == 0)
+                throw new InvalidDataException(Assets.Resources.Home_Face_Capture_Camera_Not_Running);
+            File.Move(temporary, destination, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
+    }
+}
+
 public class PositionalBinCollector(uint headerFlags)
 {
     private readonly object _lock = new();
     private readonly List<Frame> _frames = new();
+    // The overlay deliberately withholds gaze labels when the headset is still.
+    // Camera activity must include the frames omitted from the training set.
+    private ulong _lastCameraFrame;
+    internal void OnCameraFrame() => _lastCameraFrame = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private HmdPositionalDataPacket? _latestPosData;
 
     public void UpdatePositionalData(HmdPositionalDataPacket posData)
@@ -42,6 +80,7 @@ public class PositionalBinCollector(uint headerFlags)
 
     public Frame? AddFrame(Mat left, Mat right)
     {
+        OnCameraFrame();
         var posData = Interlocked.CompareExchange(ref _latestPosData, null, null);
         if (posData == null)
             return null;
@@ -80,7 +119,7 @@ public class PositionalBinCollector(uint headerFlags)
             _frames.Clear();
         }
 
-        CaptureBin.IO.CaptureBin.WriteAll(Path.Combine(Utils.ModelDataDirectory, path), copy);
+        EyeCaptureFile.SaveCapture(path, copy, _lastCameraFrame);
     }
 }
 public class BinCollector(uint headerFlags)
@@ -149,6 +188,6 @@ public class BinCollector(uint headerFlags)
             _frames.Clear();
         }
 
-        CaptureBin.IO.CaptureBin.WriteAll(Path.Combine(Utils.ModelDataDirectory, path), copy);
+        EyeCaptureFile.SaveCapture(path, copy, copy.Count == 0 ? 0 : copy[^1].Header.Timestamp);
     }
 }

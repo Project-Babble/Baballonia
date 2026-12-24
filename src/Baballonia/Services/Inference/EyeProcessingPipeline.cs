@@ -34,7 +34,8 @@ public class EyeProcessingPipeline(IEyePipelineEventBus eyePipelineEventBus) : D
                 bus.HasSubscribers<EyePipelineEvents.NewTransformedFrameEvent>())
             {
                 using var preview = dual.MergePlanes();
-                eyePipelineEventBus.Publish(new EyePipelineEvents.NewTransformedFrameEvent(preview));
+                eyePipelineEventBus.Publish(new EyePipelineEvents.NewTransformedFrameEvent(preview)
+                    { HasStaleEye = VideoSource is DualCameraSource { HasStaleEye: true } });
             }
             planes = _imageCollector.CollectPlanes(dual.LeftPlane, dual.RightPlane);
         }
@@ -42,7 +43,8 @@ public class EyeProcessingPipeline(IEyePipelineEventBus eyePipelineEventBus) : D
         {
             using var transformed = ImageTransformer?.Apply(frame);
             if (transformed == null) return null;
-            eyePipelineEventBus.Publish(new EyePipelineEvents.NewTransformedFrameEvent(transformed));
+            eyePipelineEventBus.Publish(new EyePipelineEvents.NewTransformedFrameEvent(transformed)
+                { HasStaleEye = VideoSource is DualCameraSource { HasStaleEye: true } });
             planes = _imageCollector.CollectPlanes(transformed);
         }
         if (planes == null || InferenceService == null)

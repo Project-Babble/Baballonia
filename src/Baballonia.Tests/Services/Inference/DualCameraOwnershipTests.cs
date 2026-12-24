@@ -2,6 +2,7 @@ using Baballonia.Services.Inference;
 using Baballonia.Services.Inference.Enums;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using OpenCvSharp;
+using System.Threading.Tasks;
 
 namespace Baballonia.Tests.Services.Inference;
 
@@ -21,6 +22,30 @@ public sealed class DualCameraOwnershipTests
         public bool Start() => true;
         public bool Stop() => true;
         public void Dispose() => Next?.Dispose();
+    }
+
+    [TestMethod]
+    public async Task StalledPeerCanStillPreviewButCannotSupplyCalibrationSamples()
+    {
+        static Mat Frame() => new(4, 4, MatType.CV_8UC1, Scalar.All(40));
+        var left = new Camera { Next = Frame() };
+        var right = new Camera();
+        using var dual = new DualCameraSource { LeftCam = left, RightCam = right };
+        using var initial = dual.GetFrame();
+        Assert.IsTrue(dual.HasStaleEye);
+        left.Next = Frame();
+        right.Next = Frame();
+        using var pair = dual.GetFrame();
+        Assert.IsFalse(dual.HasStaleEye);
+        await Task.Delay(250);
+        left.Next = Frame();
+        using var stale = dual.GetFrame();
+        Assert.IsNotNull(stale);
+        Assert.IsTrue(dual.HasStaleEye);
+        right.Next = Frame();
+        left.Next = Frame();
+        using var recovered = dual.GetFrame();
+        Assert.IsFalse(dual.HasStaleEye);
     }
 
     [TestMethod]
@@ -64,6 +89,7 @@ public sealed class DualCameraOwnershipTests
         using var dual = new DualCameraSource { RightCam = new Camera { Next = frame } };
         using var pair = dual.GetFrame();
         Assert.IsNotNull(pair);
+        Assert.IsFalse(dual.HasStaleEye);
         Assert.IsTrue(frame.IsDisposed);
         Assert.AreEqual(new Size(4, 2), pair.Size());
         Assert.AreEqual((byte)11, pair.At<byte>(0, 0));

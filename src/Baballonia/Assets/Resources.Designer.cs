@@ -275,6 +275,12 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Aero_Calibration_Failed", resourceCulture);
             }
         }
+
+        public static string Aero_Calibration_RequiresFull {
+            get {
+                return ResourceManager.GetString("Aero_Calibration_RequiresFull", resourceCulture);
+            }
+        }
         
         /// <summary>
         ///   Looks up a localized string similar to Calibration stopped: the overlay did not respond during the &quot;{0}&quot; step..

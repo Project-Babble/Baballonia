@@ -13,13 +13,17 @@ namespace Baballonia.Desktop.Calibration;
 public class OverlayProgram : IOverlayProgram
 {
     private readonly ILogger<OverlayProgram> _logger;
-    private readonly string? _executablePath;
+    private readonly string _executablePath;
+    private readonly object _gate = new();
     private Process? _process;
+    private Task _exit = Task.CompletedTask;
+    private bool _disposed;
 
     public OverlayProgram(ILogger<OverlayProgram> logger)
     {
         var isWindows = OperatingSystem.IsWindows();
-        var isArm = RuntimeInformation.OSArchitecture is Architecture.Arm or Architecture.Arm64 or Architecture.Armv6;
+        // The win-x64 package still contains the x64 overlay on an ARM host.
+        var isArm = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Arm64 or Architecture.Armv6;
         var architectureIdentifier = isArm ? "arm64" : "x86_64";
         var overlayPath = Path.Combine(AppContext.BaseDirectory, "Calibration", isWindows ? "Windows" : "Linux",
             "Overlay");
@@ -32,29 +36,13 @@ public class OverlayProgram : IOverlayProgram
     public bool CanStart()
     {
         if (File.Exists(_executablePath)) return true;
-        _logger.LogError("Trainer program not found: {} not exists", _executablePath);
+        _logger.LogError("Calibration overlay not found: {Path}", _executablePath);
         return false;
     }
 
     public void Start()
     {
-        Stop();
-
-        var processName = Path.GetFileNameWithoutExtension(_executablePath);
-        foreach (var p in Process.GetProcesses().Where(p => p.ProcessName == processName))
-        {
-            p.Kill(true);
-        }
-
-        var processes = Process.GetProcesses();
-        var hasSteamVr = IsProcessRunning(processes, "vrserver");
-        var hasMonado = IsProcessRunning(processes, "monado");
-        var hasWivrn = IsProcessRunning(processes, "wivrn-server");
-
-        var xrMode =
-            !hasSteamVr && !hasMonado && !hasWivrn ? XrMode.Debug :
-            OperatingSystem.IsWindows() && hasSteamVr ? XrMode.OpenVr :
-            XrMode.OpenXr;
+        var xrMode = DetectXrMode();
 
         // Without a VR runtime the overlay falls back to a desktop debug window. Show it instead of
         // hiding it, otherwise the user gets no feedback at all while calibration waits on it.
@@ -77,40 +65,84 @@ public class OverlayProgram : IOverlayProgram
             Arguments = launchArgs
         };
 
-        _process = new Process
-        {
-            StartInfo = startInfo,
-            EnableRaisingEvents = true
-        };
-
-        _process.Start();
+        Start(startInfo);
     }
 
-    private static bool IsProcessRunning(Process[] ps, string name) =>
-        ps.Any(p => p.ProcessName.Contains(name, StringComparison.OrdinalIgnoreCase));
+    private static XrMode DetectXrMode()
+    {
+        var processes = Process.GetProcesses();
+        try
+        {
+            bool Running(string name) =>
+                processes.Any(p => p.ProcessName.Contains(name, StringComparison.OrdinalIgnoreCase));
+            if (Running("vrserver")) return OperatingSystem.IsWindows() ? XrMode.OpenVr : XrMode.OpenXr;
+            return Running("monado") || Running("wivrn-server") ? XrMode.OpenXr : XrMode.Debug;
+        }
+        finally
+        {
+            foreach (var process in processes) process.Dispose();
+        }
+    }
+
+    internal void Start(ProcessStartInfo startInfo)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            // Only stop the overlay this launcher owns. Another session can be
+            // running a process with the same name, especially on a shared PC.
+            StopCurrent();
+            _process = Process.Start(startInfo) ?? throw new InvalidOperationException("Overlay did not start.");
+            _exit = ObserveExitAsync(_process);
+        }
+    }
+
+    private async Task ObserveExitAsync(Process process)
+    {
+        try
+        {
+            await process.WaitForExitAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_process == process) _process = null;
+                process.Dispose();
+            }
+        }
+    }
 
     public Task WaitForExitAsync(CancellationToken ct = default)
     {
-        return _process == null ?
-            Task.CompletedTask :
-            _process.WaitForExitAsync(ct);
+        // Cancelling an individual wait must not abandon the process handle.
+        lock (_gate) return _exit.WaitAsync(ct);
+    }
+
+    private void StopCurrent()
+    {
+        if (_process == null) return;
+        try
+        {
+            if (!_process.HasExited) _process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException) { } // Exited between HasExited and Kill.
+        _process = null;
     }
 
     public void Stop()
     {
-        try
-        {
-            if (_process is { HasExited: false })
-                _process.Kill(true);
-        }
-        catch (InvalidOperationException)
-        {
-            // Process already exited.
-        }
-        _process = null;
+        lock (_gate) StopCurrent();
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            StopCurrent();
+        }
+    }
 
     private enum XrMode
     {

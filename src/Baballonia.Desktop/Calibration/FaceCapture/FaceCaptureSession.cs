@@ -54,9 +54,15 @@ public sealed class FaceCaptureSession(
 
     public async Task RunAsync(OverlayMessageDispatcher dispatcher, CancellationToken ct)
     {
+        await RunSequenceAsync((name, duration) => RunOverlayRoutineAsync(dispatcher, name, duration, ct));
+        dispatcher.Dispatch(new RunFixedLenghtRoutinePacket("close"));
+    }
+
+    internal async Task RunSequenceAsync(Func<string, TimeSpan, Task> present)
+    {
         _started = DateTimeOffset.UtcNow;
 
-        await RunOverlayRoutineAsync(dispatcher, $"facetutorial_{routine.Name}", TutorialDuration, ct);
+        await present($"facetutorial_{routine.Name}", TutorialDuration);
 
         recorder.Start();
         try
@@ -66,32 +72,35 @@ public sealed class FaceCaptureSession(
                 var step = routine.Steps[i];
                 var stepNumber = i + 1;
 
-                await RunOverlayRoutineAsync(dispatcher, $"face_{step.Log}_prep",
-                    TimeSpan.FromSeconds(routine.PrepSeconds), ct);
+                await present($"face_{step.Log}_prep", TimeSpan.FromSeconds(routine.PrepSeconds));
 
+                var firstFrame = recorder.FrameCount;
                 if (step.Mode == FaceCaptureStepMode.Alternate)
                 {
-                    await RunAlternateAsync(dispatcher, step, stepNumber, ct);
-                    continue;
+                    await RunAlternateAsync(present, step, stepNumber);
                 }
+                else
+                {
+                    BeginSegment(step.Log, new FaceCaptureLabel(stepNumber, FaceCapturePhase.Hold, step.EyeLabels, step.InMovement));
+                    await present($"face_{step.Log}", TimeSpan.FromSeconds(routine.HoldSeconds));
 
-                BeginSegment(step.Log, new FaceCaptureLabel(stepNumber, FaceCapturePhase.Hold, step.EyeLabels, step.InMovement));
-                await RunOverlayRoutineAsync(dispatcher, $"face_{step.Log}",
-                    TimeSpan.FromSeconds(routine.HoldSeconds), ct);
-
-                BeginSegment("Neutral", new FaceCaptureLabel(stepNumber, FaceCapturePhase.Relax, NeutralEyeLabels, false));
-                await RunOverlayRoutineAsync(dispatcher, "face_relax",
-                    TimeSpan.FromSeconds(FaceCaptureRoutines.RelaxSeconds), ct);
-                EndSegment();
+                    BeginSegment("Neutral", new FaceCaptureLabel(stepNumber, FaceCapturePhase.Relax, NeutralEyeLabels, false));
+                    await present("face_relax", TimeSpan.FromSeconds(FaceCaptureRoutines.RelaxSeconds));
+                    EndSegment();
+                }
+                RequireFramesSince(firstFrame, step.Log);
             }
 
-            await RunOverlayRoutineAsync(dispatcher, $"face_freeform_{routine.Name}_prep",
-                TimeSpan.FromSeconds(routine.PrepSeconds), ct);
+            await present($"face_freeform_{routine.Name}_prep", TimeSpan.FromSeconds(routine.PrepSeconds));
 
             BeginSegment("Freeform", new FaceCaptureLabel(0, FaceCapturePhase.Freeform, null, false));
             for (var prompt = 1; prompt <= routine.FreeformPrompts; prompt++)
-                await RunOverlayRoutineAsync(dispatcher, $"face_freeform_{routine.Name}_{prompt}",
-                    TimeSpan.FromSeconds(FaceCaptureRoutines.FreeformPromptSeconds), ct);
+            {
+                var firstFrame = recorder.FrameCount;
+                var name = $"face_freeform_{routine.Name}_{prompt}";
+                await present(name, TimeSpan.FromSeconds(FaceCaptureRoutines.FreeformPromptSeconds));
+                RequireFramesSince(firstFrame, name);
+            }
             EndSegment();
         }
         finally
@@ -99,8 +108,14 @@ public sealed class FaceCaptureSession(
             EndSegment();
             await recorder.StopAsync();
         }
+    }
 
-        dispatcher.Dispatch(new RunFixedLenghtRoutinePacket("close"));
+    // A disconnected camera can leave the overlay running for minutes. Earlier frames
+    // would otherwise make an empty remainder look like a successful capture.
+    private void RequireFramesSince(int firstFrame, string step)
+    {
+        if (recorder.FrameCount == firstFrame)
+            throw new InvalidDataException($"No frames recorded during guided capture step '{step}'.");
     }
 
     // Eye/brow neutral is eyes open with relaxed brows; mouth captures carry no eye labels
@@ -113,8 +128,7 @@ public sealed class FaceCaptureSession(
     /// One extra cycle runs up front: the user is still reading and transitioning during the first pose half,
     /// so it is labelled as warmup (matches the Python tool).
     /// </summary>
-    private async Task RunAlternateAsync(OverlayMessageDispatcher dispatcher, FaceCaptureStep step, int stepNumber,
-        CancellationToken ct)
+    private async Task RunAlternateAsync(Func<string, TimeSpan, Task> present, FaceCaptureStep step, int stepNumber)
     {
         const double period = FaceCaptureRoutines.AlternatePeriodSeconds;
         var half = TimeSpan.FromSeconds(period / 2);
@@ -125,11 +139,11 @@ public sealed class FaceCaptureSession(
             var warmup = cycle == 0;
             BeginSegment(warmup ? $"{step.Log}_warmup" : step.Log, new FaceCaptureLabel(stepNumber,
                 warmup ? FaceCapturePhase.Warmup : FaceCapturePhase.AlternateOn, step.EyeLabels, step.InMovement));
-            await RunOverlayRoutineAsync(dispatcher, $"face_{step.Log}_on", half, ct);
+            await present($"face_{step.Log}_on", half);
 
             BeginSegment("Neutral_alt",
                 new FaceCaptureLabel(stepNumber, FaceCapturePhase.AlternateOff, NeutralEyeLabels, false));
-            await RunOverlayRoutineAsync(dispatcher, "face_alt_off", half, ct);
+            await present("face_alt_off", half);
         }
 
         EndSegment();

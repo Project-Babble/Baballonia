@@ -27,7 +27,6 @@ public class OverlayTrainerService(
 {
     // "Share eye/face data" in the app settings; covers both eye calibration and face capture uploads
     private const string ShareDataSetting = "AppSettings_ShareEyeData";
-    private static readonly TimeSpan CameraCheckTimeout = TimeSpan.FromSeconds(3);
 
     private const int OverlayPort = 2425;
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(30);
@@ -36,6 +35,7 @@ public class OverlayTrainerService(
     // The overlay can drop a packet sent right after it connects (its receive side isn't ready yet),
     // which leaves the first routine waiting forever. Give it a moment before the first dispatch.
     private static readonly TimeSpan PostConnectSettle = TimeSpan.FromMilliseconds(250);
+    private int _running;
 
     public void Dispose()
     {
@@ -45,21 +45,50 @@ public class OverlayTrainerService(
     public async Task<(bool success, string status)> EyeTrackingCalibrationRequested(
         CalibrationRoutine.Routines routine)
     {
+        // Navigating back to Home creates a new command. Only the service owns
+        // the shared listener, overlay, trainer and calibration files.
+        if (Interlocked.CompareExchange(ref _running, 1, 0) != 0)
+            return (false, Resources.Aero_Overlay_AlreadyRunning);
+        try
+        {
+            return await RunAsync(routine);
+        }
+        finally
+        {
+            Volatile.Write(ref _running, 0);
+        }
+    }
+
+    internal static bool HasRequiredSamples(CalibrationRoutine.Routines routine, string directory)
+    {
+        var prior = routine switch
+        {
+            CalibrationRoutine.Routines.GazeOnly => "blink.bin",
+            CalibrationRoutine.Routines.BlinkOnly => "gaze.bin",
+            _ => null
+        };
+        if (prior == null) return true;
+        var file = new FileInfo(Path.Combine(directory, prior));
+        return file.Exists && file.Length > 0;
+    }
+
+    private async Task<(bool success, string status)> RunAsync(CalibrationRoutine.Routines routine)
+    {
         var capture = routine switch
         {
             CalibrationRoutine.Routines.FaceMouthCapture => FaceCaptureRoutines.Mouth,
             CalibrationRoutine.Routines.FaceEyeBrowCapture => FaceCaptureRoutines.EyeBrow,
             _ => null
         };
-        if (capture != null)
-        {
-            if (!localSettingsService.ReadSetting<bool>(ShareDataSetting))
-                return (false, Resources.Home_Face_Capture_Sharing_Disabled);
+        if (capture != null && !localSettingsService.ReadSetting<bool>(ShareDataSetting))
+            return (false, Resources.Home_Face_Capture_Sharing_Disabled);
 
-            if (!await FaceCaptureRecorder.WaitForFrameAsync(capture.Source, facePipelineEventBus,
-                    eyePipelineEventBus, CameraCheckTimeout))
-                return (false, Resources.Home_Face_Capture_Camera_Not_Running);
-        }
+        if (!HasRequiredSamples(routine, Utils.ModelDataDirectory))
+            return (false, Resources.Aero_Calibration_RequiresFull);
+
+        if (!await FaceCaptureRecorder.WaitForFrameAsync(capture?.Source ?? FaceCaptureSource.EyeCameras,
+                facePipelineEventBus, eyePipelineEventBus, EyeCaptureFile.CameraTimeout))
+            return (false, Resources.Home_Face_Capture_Camera_Not_Running);
 
         if (!overlayProgram.CanStart())
         {
@@ -123,7 +152,7 @@ public class OverlayTrainerService(
 
             await Task.Delay(PostConnectSettle, overlayGone.Token);
 
-            (bool success, string status) result = (true, string.Empty);
+            (bool success, string status) result = (true, Resources.Aero_Calibration_Success);
             if (capture != null)
             {
                 result = await RunFaceCaptureAsync(capture, messageDispatcher, overlayGone.Token);
@@ -201,7 +230,10 @@ public class OverlayTrainerService(
         if (localSettingsService.ReadSetting<bool>(ShareDataSetting))
         {
             var userCal = Path.Combine(Utils.ModelDataDirectory, "user_cal.bin");
-            await dataUploaderService.UploadDataAsync(userCal);
+            // Sharing is optional. A failed upload cannot undo a model that
+            // has already been selected and saved successfully.
+            try { await dataUploaderService.UploadDataAsync(userCal); }
+            catch (Exception ex) { logger.LogWarning(ex, "Could not share eye calibration data"); }
         }
     }
 

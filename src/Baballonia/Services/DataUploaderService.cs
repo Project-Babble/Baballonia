@@ -56,41 +56,45 @@ cGmQGUQ2S2mcUlUC5lN2EMkuJybKiMeALJNEk2IqBi/rZIWrCzHTcuuvjSOjyck0
 
     public async Task UploadDataAsync(string pathToFile)
     {
-        var dataToUpload = await File.ReadAllBytesAsync(pathToFile);
         var fileName = Path.GetFileName(pathToFile);
         var uniqueName = $"{_identityService.GetUniqueUserId()}_{DateTime.Now:yyyyMMdd_HHmmss}_{fileName}";
 
+        // Guided captures can exceed the maximum size of a managed byte array.
+        // Keep a seekable encrypted stream for S3 retries without buffering the recording in RAM.
+        await using var payload = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536,
+            FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
+        PutObjectRequest request;
+        await using (var source = File.OpenRead(pathToFile))
+            request = await PrepareUploadAsync(source, payload, _publicRsa, uniqueName);
+        await _uploaderClient.PutObjectAsync(request);
+    }
+
+    internal static async Task<PutObjectRequest> PrepareUploadAsync(Stream source, Stream payload, RSA publicKey, string key)
+    {
         using var aes = Aes.Create();
         aes.GenerateKey();
         aes.GenerateIV();
 
-        byte[] encryptedData;
+        var encryptedKey = publicKey.Encrypt(aes.Key, RSAEncryptionPadding.OaepSHA256);
+        await payload.WriteAsync(BitConverter.GetBytes(encryptedKey.Length));
+        await payload.WriteAsync(encryptedKey);
+        await payload.WriteAsync(aes.IV);
         using (var encryptor = aes.CreateEncryptor())
-        using (var ms = new MemoryStream())
+        await using (var encrypted = new CryptoStream(payload, encryptor, CryptoStreamMode.Write, leaveOpen: true))
         {
-            await using (var cs = new CryptoStream(ms, encryptor, CryptoStreamMode.Write))
-            {
-                await cs.WriteAsync(dataToUpload);
-            }
-            encryptedData = ms.ToArray();
+            await source.CopyToAsync(encrypted, 65536);
         }
 
-        var encryptedKey = _publicRsa.Encrypt(aes.Key, RSAEncryptionPadding.OaepSHA256);
-
-        var finalData = new byte[4 + encryptedKey.Length + aes.IV.Length + encryptedData.Length];
-        BitConverter.GetBytes(encryptedKey.Length).CopyTo(finalData, 0);
-        encryptedKey.CopyTo(finalData, 4);
-        aes.IV.CopyTo(finalData, 4 + encryptedKey.Length);
-        encryptedData.CopyTo(finalData, 4 + encryptedKey.Length + aes.IV.Length);
-
-        var putRequest = new PutObjectRequest
+        payload.Position = 0;
+        var checksum = await SHA256.HashDataAsync(payload);
+        payload.Position = 0;
+        return new PutObjectRequest
         {
             BucketName = BucketName,
-            Key = uniqueName,
-            ChecksumSHA256 = Convert.ToHexString(SHA256.HashData(finalData)),
-            InputStream = new MemoryStream(finalData)
+            Key = key,
+            ChecksumSHA256 = Convert.ToBase64String(checksum),
+            InputStream = payload
         };
-
-        await _uploaderClient.PutObjectAsync(putRequest);
     }
 }

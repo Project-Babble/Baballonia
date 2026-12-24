@@ -152,7 +152,11 @@ public sealed class FaceCaptureRecorder(
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Action<FacePipelineEvents.NewFrameEvent> onFace = _ => tcs.TrySetResult();
-        Action<EyePipelineEvents.NewFrameEvent> onEye = _ => tcs.TrySetResult();
+        Action<EyePipelineEvents.NewTransformedFrameEvent> onEye = e =>
+        {
+            // Raw camera input can arrive before there is a usable pair for calibration.
+            if (!e.HasStaleEye && IsEyePair(e.image)) tcs.TrySetResult();
+        };
 
         if (source == FaceCaptureSource.FaceCamera) faceBus.Subscribe(onFace);
         else eyeBus.Subscribe(onEye);
@@ -241,11 +245,13 @@ public sealed class FaceCaptureRecorder(
         }
     }
 
+    private static bool IsEyePair(Mat? image) => image != null && !image.Empty() && image.Channels() == 2;
+
     private void OnEyeFrame(EyePipelineEvents.NewTransformedFrameEvent e)
     {
         lock (_pendingLock)
         {
-            if (_label == null || e.image == null || e.image.Empty() || e.image.Channels() != 2) return;
+            if (_label == null || e.HasStaleEye || !IsEyePair(e.image)) return;
             var time = NowMs();
             // Split creates independent Mats. Eye calibration stores channel 1 as the left eye.
             var images = e.image.Split();

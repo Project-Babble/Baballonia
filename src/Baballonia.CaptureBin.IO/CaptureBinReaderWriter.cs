@@ -16,7 +16,7 @@ public static class CaptureBin
     /// Enumerate frames from a .bin stream. Stops at EOF or first malformed record.
     /// The stream must be readable and positioned at the beginning of the file or record.
     /// </summary>
-    private static IEnumerable<Frame> Read(Stream stream)
+    private static IEnumerable<Frame> Read(Stream stream, bool requireComplete = false)
     {
         ArgumentNullException.ThrowIfNull(stream);
         if (!stream.CanRead) throw new ArgumentException(@"Stream not readable", nameof(stream));
@@ -27,18 +27,18 @@ public static class CaptureBin
         {
             var read = FillBuffer(stream, headerBytes);
             if (read == 0) yield break; // EOF cleanly at record boundary
-            if (read < headerBytes.Length) yield break; // partial header – stop
+            if (read < headerBytes.Length) break;
 
             var header = BytesToStruct<CaptureFrameHeader>(headerBytes);
 
             // Basic sanity checks
             if (header.JpegDataLeftLength > 100 * 1024 * 1024u || header.JpegDataRightLength > 100 * 1024 * 1024u)
-                yield break;
+                break;
 
             var left = ReadBytes(stream, (int)header.JpegDataLeftLength);
-            if (left == null) yield break;
+            if (left == null) break;
             var right = ReadBytes(stream, (int)header.JpegDataRightLength);
-            if (right == null) yield break;
+            if (right == null) break;
 
             yield return new Frame
             {
@@ -47,6 +47,8 @@ public static class CaptureBin
                 RightJpeg = right
             };
         }
+
+        if (requireComplete) throw new InvalidDataException("Incomplete or invalid capture record.");
     }
 
     /// <summary>
@@ -92,6 +94,14 @@ public static class CaptureBin
     {
         using var fs = File.OpenRead(path);
         return Read(fs).ToList();
+    }
+
+    /// <summary>Stream a capture for training, rejecting incomplete records.</summary>
+    public static IEnumerable<Frame> ReadCompleteFrames(string path)
+    {
+        using var fs = File.OpenRead(path);
+        foreach (var frame in Read(fs, requireComplete: true))
+            yield return frame;
     }
 
     /// <summary>

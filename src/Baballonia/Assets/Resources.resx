@@ -678,6 +678,9 @@
   <data name="Aero_Calibration_Failed" xml:space="preserve">
     <value>Failed to start calibration!</value>
   </data>
+  <data name="Aero_Calibration_RequiresFull" xml:space="preserve">
+    <value>Run Eye Calibration once before recalibrating gaze or blink separately.</value>
+  </data>
   <data name="Aero_Calibration_Success" xml:space="preserve">
     <value>Eye tracking calibration successful!</value>
   </data>
