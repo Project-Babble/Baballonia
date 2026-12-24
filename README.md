@@ -24,6 +24,12 @@ Head to the releases tab and [download the latest tarball](https://github.com/Pr
 
 You may be prompted to download the .NET runtime for desktop apps, install it if need be.
 
+Camera discovery and capture use udev, Video4Linux and the GStreamer base libraries. On Ubuntu 24.04, install the runtime packages with
+
+```sh
+sudo apt install libudev1 libv4l-0t64 libgstreamer-plugins-base1.0-0
+```
+
 ### MacOS
 
 Baballonia currently does not have an installer for MacOS. You will need to follow our build instructions and run it from source.

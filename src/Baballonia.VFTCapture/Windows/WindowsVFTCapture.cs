@@ -9,6 +9,10 @@ namespace Baballonia.VFTCapture.Windows;
 /// </summary>
 public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(source, logger)
 {
+    private static readonly TrackerPower Power = new(
+        () => WindowsUsbCommunicator.activate_tracker(0),
+        () => WindowsUsbCommunicator.deactivate_tracker(0));
+
     private readonly object _lifecycle = new();
     private Thread? _reader;
     private volatile bool _stopRequested;
@@ -29,10 +33,11 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
 
     private void ReadFrames(TaskCompletionSource<bool> opened)
     {
-        var activated = false;
+        var registered = false;
         try
         {
-            activated = WindowsUsbCommunicator.activate_tracker(0);
+            Power.BeginCapture();
+            registered = true;
             if (_stopRequested) return;
             using var capture = int.TryParse(Source, out var index)
                 ? VideoCapture.FromCamera(index, VideoCaptureAPIs.MSMF)
@@ -73,9 +78,9 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
             IsReady = false;
             ClearRawMat();
             opened.TrySetResult(false);
-            if (activated)
+            if (registered)
             {
-                try { WindowsUsbCommunicator.deactivate_tracker(0); }
+                try { Power.EndCapture(); }
                 catch (Exception ex) { Logger.LogWarning(ex, "Failed to deactivate VFT"); }
             }
         }
@@ -96,5 +101,34 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
     {
         if (!_stopRequested) StopCapture();
         base.Dispose();
+    }
+}
+
+// blluc controls one tracker globally. A stopped MSMF reader can outlive the
+// bounded Join and finish after its replacement has already started.
+internal sealed class TrackerPower(Func<bool> enable, Action disable)
+{
+    private readonly Lock _gate = new();
+    private int _readers;
+    private bool _activated;
+
+    public void BeginCapture()
+    {
+        lock (_gate)
+        {
+            // Retry activation on every open, including after a USB reconnect.
+            _activated |= enable();
+            _readers++;
+        }
+    }
+
+    public void EndCapture()
+    {
+        lock (_gate)
+        {
+            if (--_readers != 0 || !_activated) return;
+            _activated = false;
+            disable();
+        }
     }
 }

@@ -25,18 +25,22 @@ public class SingleCameraSourceFactory
         _platformConnector = platformConnector;
     }
 
-    public SingleCameraSource? Create(string address, string providerName)
+    public SingleCameraSource? Create(string address, string providerName) => Create(address, providerName, address);
+
+    private SingleCameraSource? Create(string address, string providerName, string displayName)
     {
-        var factories = _platformConnector.GetCaptureFactories();
-        // Prefer the latest-frame HTTP reader to OpenCV's generic URL backend unless explicitly overridden.
-        if (string.IsNullOrEmpty(providerName) && Uri.TryCreate(address, UriKind.Absolute, out var uri) &&
-            uri.Scheme is "http" or "https")
+        var candidates = _platformConnector.GetCaptureFactories()
+            .Where(f => (string.IsNullOrEmpty(providerName) || f.GetProviderName() == providerName) && f.CanConnect(address));
+        if (string.IsNullOrEmpty(providerName))
         {
-            factories = factories.OrderByDescending(f => f.GetProviderName() == "Wireless/IP Camera").ToArray();
+            // Module enumeration order is unspecified. The Vive backend accepts ordinary
+            // webcams too, but interprets their pixels as a packed tracker image.
+            var preferred = DefaultProvider(address, displayName);
+            candidates = candidates.OrderByDescending(f => f.GetProviderName() == preferred)
+                .ThenBy(f => f.GetProviderName() == "Vive Facial Tracker");
         }
 
-        var provider = factories.FirstOrDefault(f =>
-            (string.IsNullOrEmpty(providerName) || f.GetProviderName() == providerName) && f.CanConnect(address));
+        var provider = candidates.FirstOrDefault();
         if (provider == null)
         {
             _logger.LogError("No compatible camera provider found for {Provider}", providerName);
@@ -50,19 +54,45 @@ public class SingleCameraSourceFactory
 
     public Task<SingleCameraSource?> CreateStart(string address) => CreateStart(address, string.Empty);
 
+    private static string? DefaultProvider(string address, string displayName)
+    {
+        if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")
+            return "Wireless/IP Camera";
+
+        // Linux udev replaces spaces with underscores and appends the video node.
+        var label = displayName.Replace('_', ' ');
+        if (label.Contains("HTC Multimedia Camera", StringComparison.OrdinalIgnoreCase) ||
+            label.Contains("Vive Facial Tracker", StringComparison.OrdinalIgnoreCase))
+            return "Vive Facial Tracker";
+        if (address.StartsWith("/dev/video", StringComparison.Ordinal))
+            return "V4L2 Camera";
+        return int.TryParse(address, out _) ? "Normal Camera" : null;
+    }
+
+    // The picker displays device names but the capture modules probe the resolved
+    // DirectShow index, /dev node or serial port. Use the same snapshot for both.
+    internal static string ResolveAddress(IDeviceEnumerator devices, string address)
+    {
+        var cameras = devices.Cameras;
+        if (cameras == null) return address;
+        if (cameras.TryGetValue(address, out var mapped)) return mapped;
+        string? match = null;
+        foreach (var pair in cameras)
+        {
+            if (!string.Equals(pair.Key, address, StringComparison.OrdinalIgnoreCase)) continue;
+            if (match != null) return address;
+            match = pair.Value;
+        }
+        return match ?? address;
+    }
+
     public Task<SingleCameraSource?> CreateStart(string address, string providerName)
     {
-        var camera = address;
-
         _deviceEnumerator.Cameras ??= _deviceEnumerator.UpdateCameras();
-        if (_deviceEnumerator.Cameras.TryGetValue(camera, out var mappedAddress))
-        {
-            camera = mappedAddress;
-        }
-
+        var camera = ResolveAddress(_deviceEnumerator, address);
         return Task.Run<SingleCameraSource?>(async () =>
         {
-            var cameraSource = Create(camera, providerName);
+            var cameraSource = Create(camera, providerName, address);
             if (cameraSource == null)
                 return null;
 

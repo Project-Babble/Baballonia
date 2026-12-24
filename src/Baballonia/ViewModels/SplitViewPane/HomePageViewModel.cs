@@ -47,7 +47,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         // this particular property is used as event indicator lmao
         [ObservableProperty] private bool _importantSettingsProperty;
 
-        [ObservableProperty] private string _displayAddress;
+        [ObservableProperty] private string _displayAddress = "";
         [ObservableProperty] private bool _flipHorizontally = false;
         [ObservableProperty] private bool _flipVertically = false;
         [ObservableProperty] private float _rotation = 0f;
@@ -88,17 +88,13 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             var displayAddress = _localSettingsService.ReadSetting<string>("LastOpened" + Name);
             var camSettings = _localSettingsService.ReadSetting<CameraSettings>(Name) ?? CameraSettings;
             ShouldAutostart = _localSettingsService.ReadSetting("ShouldAutostart" + Name, false);
-            var preferredCapture = _localSettingsService.ReadSetting<string>("LastOpenedPreferredCapture" + Name);
-            if (preferredCapture == "Default") preferredCapture = Assets.Resources.Home_Backend_Default;
 
             UpdateCameraDropDown(cameras);
-            DisplayAddress = displayAddress;
+            DisplayAddress = displayAddress ?? "";
             FlipHorizontally = camSettings.UseHorizontalFlip;
             FlipVertically = camSettings.UseVerticalFlip;
             Rotation = camSettings.RotationRadians;
             Gamma = camSettings.Gamma;
-            SelectedCaptureMethod = preferredCapture;
-
 
             CropManager.SetCropZone(camSettings.Roi);
             OverlayRectangle = CropManager.CropZone.GetRect();
@@ -107,33 +103,29 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             OnCropUpdated();
         }
 
-        partial void OnDisplayAddressChanged(string value)
+        partial void OnDisplayAddressChanged(string value) => UpdateCaptureMethods(value, null);
+
+        private void UpdateCaptureMethods(string? displayAddress, string? preferred)
         {
-            // "it looks like shit" be damned, i've seen *way* too many instances of people needing to force
-            // a capture backend and this stupid visual preference garbage is getting in the way of it.
-            // we're going to get more support tickets from people who can't find this when they're on linux or
-            // using vive face trackers.
-            // if you think it looks bad, suck it, make it look better yourself, it has to be here,
-            // the NEED take precedent over visual preferences.
-            //var advancedEnabled = _localSettingsService.ReadSetting<bool>("AppSettings_AdvancedOptions");
-            var advancedEnabled = true;
+            var address = SingleCameraSourceFactory.ResolveAddress(_deviceEnumerator, displayAddress ?? "");
             var availableCaptureFactories = _platformConnector.GetCaptureFactories()
-                .Where(factory => factory.CanConnect(value)).ToArray();
+                .Where(factory => factory.CanConnect(address)).ToArray();
 
-            var shouldShow = advancedEnabled && availableCaptureFactories.Length >= 2;
-            CaptureMethodVisible = shouldShow;
-
+            CaptureMethodVisible = availableCaptureFactories.Length >= 2;
             CaptureMethods.Clear();
-            // IF YOU'RE TRYING TO ENABLE A SPECIFIC BACKEND FOR A CAPTURE, DO NOT TOUCH THIS!
-            // THIS IS NOT WHERE YOU FORCE A BACKEND
-            // OVERRIDE THE CANCAPTURE() METHOD INSIDE THE CAPTURE'S CAPTURE FACTORY
-            if (shouldShow)
+            if (CaptureMethodVisible)
             {
                 CaptureMethods.Add(Assets.Resources.Home_Backend_Default);
                 foreach (var match in availableCaptureFactories)
                     CaptureMethods.Add(match.GetProviderName());
 
-                SelectedCaptureMethod = availableCaptureFactories.First().GetProviderName();
+                if (string.IsNullOrEmpty(preferred) &&
+                    displayAddress == _localSettingsService.ReadSetting<string>("LastOpened" + Name))
+                    preferred = _localSettingsService.ReadSetting<string>("LastOpenedPreferredCapture" + Name);
+
+                // Choosing the first DLL here would turn automatic routing into an explicit override.
+                SelectedCaptureMethod = preferred != null && CaptureMethods.Contains(preferred)
+                    ? preferred : Assets.Resources.Home_Backend_Default;
             }
             else
             {
@@ -143,10 +135,12 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
         partial void OnSelectedCaptureMethodChanged(string value)
         {
+            // Clearing the list during a refresh is not a change of user preference.
+            if (string.IsNullOrEmpty(value)) return;
+            var setting = value == Assets.Resources.Home_Backend_Default ? "Default" : value;
             var prev = _localSettingsService.ReadSetting<string>("LastOpenedPreferredCapture" + Name);
-            if (prev != value)
-                _localSettingsService.SaveSetting("LastOpenedPreferredCapture" + Name,
-                    value == Assets.Resources.Home_Backend_Default ? "Default" : value);
+            if (prev != setting)
+                _localSettingsService.SaveSetting("LastOpenedPreferredCapture" + Name, setting);
         }
 
         partial void OnShouldAutostartChanged(bool value)
@@ -165,6 +159,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         public void UpdateCameraDropDown(string[] cameras)
         {
             var prev = DisplayAddress;
+            var preferred = SelectedCaptureMethod;
 
             Suggestions.Clear();
             foreach (var key in cameras)
@@ -173,6 +168,8 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             }
 
             DisplayAddress = prev;
+            // A hotplug may change the mapped device even if the displayed text is unchanged.
+            if (!string.IsNullOrEmpty(prev)) UpdateCaptureMethods(prev, preferred);
         }
 
 

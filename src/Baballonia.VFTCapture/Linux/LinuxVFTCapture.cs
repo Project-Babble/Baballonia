@@ -10,6 +10,7 @@ namespace Baballonia.VFTCapture.Linux;
 /// </summary>
 public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(source, logger)
 {
+    private static readonly LinuxTrackerPower Power = new();
     private readonly object _lifecycle = new();
     private Thread? _reader;
     private volatile bool _stopRequested;
@@ -30,10 +31,16 @@ public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(sou
 
     private void ReadFrames(TaskCompletionSource<bool> opened)
     {
+        var address = Source;
+        void SetPower(bool active) => SetTrackerState(address, active);
+        var registered = false;
         try
         {
-            SetTrackerState(true);
-            using var device = Device.Connect(Source);
+            if (_stopRequested) return;
+            Power.BeginCapture(address, SetPower);
+            registered = true;
+            if (_stopRequested) return;
+            using var device = Device.Connect(address);
             if (device == null || _stopRequested) return;
             device.StartCapture();
             var pix = device.CurrentFormat.pix;
@@ -63,16 +70,16 @@ public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(sou
             IsReady = false;
             ClearRawMat();
             opened.TrySetResult(false);
-            SetTrackerState(false);
+            if (registered) Power.EndCapture(address, SetPower);
         }
     }
 
-    private void SetTrackerState(bool setActive)
+    private void SetTrackerState(string address, bool setActive)
     {
         try
         {
             // Leverage IDisposable for GC-less release of handle.
-            using var device = new LinuxUsbCommunicator(Logger, Source);
+            using var device = new LinuxUsbCommunicator(Logger, address);
             if (!device.IsValid)
                 throw new NullReferenceException();
 
@@ -98,5 +105,32 @@ public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(sou
     {
         if (!_stopRequested) StopCapture();
         base.Dispose();
+    }
+}
+
+// USB power changes span multiple commands and can outlast StopCapture's bounded Join.
+// A previous reader must not switch off a replacement using the same video device.
+internal sealed class LinuxTrackerPower
+{
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, int> _readers = new();
+
+    public void BeginCapture(string source, Action<bool> setState)
+    {
+        lock (_gate)
+        {
+            setState(true);
+            _readers[source] = _readers.GetValueOrDefault(source) + 1;
+        }
+    }
+
+    public void EndCapture(string source, Action<bool> setState)
+    {
+        lock (_gate)
+        {
+            if (--_readers[source] != 0) return;
+            _readers.Remove(source);
+            setState(false);
+        }
     }
 }

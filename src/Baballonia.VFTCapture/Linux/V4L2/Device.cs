@@ -36,9 +36,11 @@ public class Device : IDisposable {
     private static readonly v4l2_pix_fmt[] SupportedFormats = [v4l2_pix_fmt.V4L2_PIX_FMT_YUYV];
 
     private const int O_RDWR = 2;
+    private const int EINTR = 4;
+    private const uint V4L2_FRMSIZE_TYPE_DISCRETE = 1;
 
     public string Address { get; private set; }
-    public v4l2_pix_fmt PixelFormat { get; private set; }
+    public v4l2_pix_fmt PixelFormat => CurrentFormat.pix.pixelformat;
     public Data.v4l2_format CurrentFormat { get; private set; }
 
     private int _fileDescriptor = -1;
@@ -86,17 +88,32 @@ public class Device : IDisposable {
             return indexA.CompareTo(indexB);
         });
 
-        var format = formats[0];
-        device.PixelFormat = format.pixelformat;
+        var pixelFormat = formats[0].pixelformat;
+        device.SetFormat(SelectFormat(pixelFormat, device.GetCurrentFormat().pix,
+            device.EnumerateFrameSizes(pixelFormat), device.EnumerateFrameIntervals));
+        return device;
+    }
 
-        Data.v4l2_frmivalenum bestInterval = default;
+    internal static Data.v4l2_frmivalenum SelectFormat(v4l2_pix_fmt pixelFormat, Data.v4l2_pix_format current,
+        IEnumerable<Data.v4l2_frmsizeenum> sizes,
+        Func<v4l2_pix_fmt, uint, uint, List<Data.v4l2_frmivalenum>> enumerateIntervals)
+    {
+        // Some drivers don't enumerate intervals. Let S_FMT adjust the current dimensions
+        // to the requested pixel format instead of sending a zero-sized, unknown format.
+        var bestInterval = new Data.v4l2_frmivalenum
+        {
+            pixel_format = pixelFormat,
+            width = current.width,
+            height = current.height
+        };
         double maxFps = 0;
         uint maxResolution = 0;
 
-        var sizes = device.EnumerateFrameSizes(device.PixelFormat);
         foreach (var size in sizes)
         {
-            var intervals = device.EnumerateFrameIntervals(device.PixelFormat, size.discrete.width, size.discrete.height);
+            // Continuous and stepwise sizes store min/max width in the same union.
+            if (size.type != V4L2_FRMSIZE_TYPE_DISCRETE) continue;
+            var intervals = enumerateIntervals(pixelFormat, size.discrete.width, size.discrete.height);
             foreach (var interval in intervals)
             {
                 double fps;
@@ -123,9 +140,7 @@ public class Device : IDisposable {
             }
         }
 
-        device.SetFormat(bestInterval);
-
-        return device;
+        return bestInterval;
     }
 
     public Data.v4l2_capability GetCapabilities()
@@ -183,6 +198,8 @@ public class Device : IDisposable {
 
         var ret = NativeMethods.v4l2_ioctl_safe(_fileDescriptor, Ioctl.VIDIOC_S_FMT, ref fmt);
         if (ret < 0) throw new Exception($"VIDIOC_S_FMT failed: errno={Marshal.GetLastWin32Error()}");
+        if (!SupportedFormats.Contains(fmt.pix.pixelformat))
+            throw new NotSupportedException($"Camera negotiated unsupported pixel format {fmt.pix.pixelformat}");
 
         CurrentFormat = fmt;
     }
@@ -299,7 +316,11 @@ public class Device : IDisposable {
         var descriptor = new Data.pollfd { fd = _fileDescriptor, events = Data.POLLIN };
         var ret = NativeMethods.poll(ref descriptor, 1, timeoutMs);
         if (ret < 0)
-            throw new Exception($"poll failed: errno={Marshal.GetLastWin32Error()}");
+        {
+            var error = Marshal.GetLastWin32Error();
+            if (error == EINTR) return false;
+            throw new Exception($"poll failed: errno={error}");
+        }
 
         // An invalid descriptor makes every poll return immediately, even with a timeout.
         var revents = descriptor.revents;
@@ -346,7 +367,6 @@ public class Device : IDisposable {
 
     public void StartCapture()
     {
-        var f = GetCurrentFormat();
         InitMMapBuffers();
         QueueAllBuffers();
         StartStreaming();
