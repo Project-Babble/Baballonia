@@ -116,7 +116,16 @@ public sealed partial class NativeVrcftService(
             }
 
             logger.LogInformation("Starting native VRCFaceTracking");
-            VRChat.EnsureVRCOSCDirectory();
+            // On Linux, Core looks for libraryfolders.vdf in the first Steam directory
+            // it finds. A leftover directory can exist without a Steam library.
+            try
+            {
+                VRChat.EnsureVRCOSCDirectory();
+            }
+            catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                logger.LogWarning(ex, "Steam library index missing. Using OSCQuery without local avatar files");
+            }
 
             _multicastDnsService ??= new MulticastDnsService(loggerFactory.CreateLogger<MulticastDnsService>());
             _provider = BuildServices(_multicastDnsService);

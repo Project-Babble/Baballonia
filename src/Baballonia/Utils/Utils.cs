@@ -1,4 +1,5 @@
 ﻿using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -49,21 +50,28 @@ public static class Utils
 
     public static readonly bool HasAdmin = OperatingSystem.IsWindows() && new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 
-    public static readonly string UserAccessibleDataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "ProjectBabble");
+    // A fresh Linux profile may not have ~/.config or Documents yet. Resolve the
+    // intended paths before creating them so startup never writes into the install directory.
+    private static readonly string AppDataDirectory = Environment.GetFolderPath(
+        Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.DoNotVerify);
+
+    public static readonly string UserAccessibleDataDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments, Environment.SpecialFolderOption.DoNotVerify),
+        "ProjectBabble");
 
     public static readonly string PersistentDataDirectory = IsSupportedDesktopOS
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ProjectBabble")
+        ? Path.Combine(AppDataDirectory, "ProjectBabble")
         : AppContext.BaseDirectory;
 
     public static readonly string ModelsDirectory = IsSupportedDesktopOS
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ProjectBabble", "Models")
+        ? Path.Combine(PersistentDataDirectory, "Models")
         : AppContext.BaseDirectory;
 
     public static readonly string ModelDataDirectory = IsSupportedDesktopOS
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ProjectBabble", "ModelData")
+        ? Path.Combine(PersistentDataDirectory, "ModelData")
         : AppContext.BaseDirectory;
 
-    public static readonly string VrcftLibsDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+    public static readonly string VrcftLibsDirectory = Path.Combine(AppDataDirectory,
         "VRCFaceTracking",
         "CustomLibs");
 
@@ -89,27 +97,20 @@ public static class Utils
         }
     }
 
-    public static void OpenUrl(string URL)
+    public static void OpenUrl(string url) => OpenUrl(url, Process.Start);
+
+    internal static void OpenUrl(string url, Func<ProcessStartInfo, Process?> start)
     {
+        if (!IsSupportedDesktopOS) return;
+
         try
         {
-            Process.Start(URL);
+            start(new ProcessStartInfo(url) { UseShellExecute = true })?.Dispose();
         }
-        catch
+        catch (Win32Exception ex)
         {
-            if (OperatingSystem.IsWindows())
-            {
-                var url = URL.Replace("&", "^&");
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            }
-            else if (OperatingSystem.IsMacOS())
-            {
-                Process.Start("open", URL);
-            }
-            else if (OperatingSystem.IsLinux())
-            {
-                Process.Start("xdg-open", URL);
-            }
+            // A missing log directory or desktop opener must not take down the UI.
+            Trace.TraceWarning("Could not open {0}: {1}", url, ex.Message);
         }
     }
 

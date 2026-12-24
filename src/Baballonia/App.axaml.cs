@@ -23,6 +23,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
 namespace Baballonia;
@@ -241,6 +242,26 @@ public partial class App : Application
                 languageService.OnLanguageUpdated += () => { Dispatcher.UIThread.Post(RefreshTrayStrings); };
                 desktop.MainWindow = new MainWindow(vm);
                 desktop.MainWindow.Loaded += (_, _) => { desktop.MainWindow.ShowOnboardingIfNeeded(); };
+                if (OperatingSystem.IsLinux())
+                {
+                    // ConsoleLifetime consumes these signals, but Avalonia owns the main loop.
+                    // Handle the signals directly so a hosted service fault cannot close the UI.
+                    void RequestShutdown(PosixSignalContext context)
+                    {
+                        context.Cancel = true;
+                        Dispatcher.UIThread.Post(() => desktop.Shutdown());
+                    }
+
+                    var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, RequestShutdown);
+                    var interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, RequestShutdown);
+                    var quit = PosixSignalRegistration.Create(PosixSignal.SIGQUIT, RequestShutdown);
+                    desktop.Exit += (_, _) =>
+                    {
+                        terminate.Dispose();
+                        interrupt.Dispose();
+                        quit.Dispose();
+                    };
+                }
                 desktop.Exit += (s, e) =>
                 {
                     OnShutdown(s, e);
