@@ -48,6 +48,7 @@
           IsVisible="{x:Static utils:Utils.IsSupportedDesktopOS}"
           Padding="12,8"
           Click="EyeModelLoad"
+          IsEnabled="{Binding !RequestVRCalibrationCommand.IsRunning}"
           Grid.Column="3">
           <Button.Content>
             <StackPanel Orientation="Horizontal" Spacing="8">

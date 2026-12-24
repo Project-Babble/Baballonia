@@ -240,6 +240,9 @@ public class ParameterSenderService : BackgroundService
             var (name, packet) = _eyes[i];
             var settings = _calibrationService.GetExpressionSettings(name);
             var value = eyes![i].Remap(settings.Lower, settings.Upper, settings.Min, settings.Max);
+            // Saturate each lid before averaging. A blink beyond one slider's
+            // range must not cancel the other eye's openness. Gaze stays signed.
+            if (i is 2 or 5) value = Math.Clamp(value, settings.Min, settings.Max);
             TrackingOscPackets.SetValue(packet, value);
             _messages[i] = packet;
             if (_bundledActive)

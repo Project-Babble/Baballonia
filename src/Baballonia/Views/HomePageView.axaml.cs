@@ -2,7 +2,6 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Media;
-using Avalonia.Platform.Storage;
 using Avalonia.VisualTree;
 using Baballonia.Contracts;
 using Baballonia.Helpers;
@@ -16,11 +15,6 @@ namespace Baballonia.Views;
 
 public partial class HomePageView : ViewBase
 {
-    private static readonly FilePickerFileType OnnxAll = new("ONNX Models")
-    {
-        Patterns = ["*.onnx"],
-    };
-
     private bool _isLayoutUpdating;
     private Window? _previewWindow;
     private HomePageViewModel? _previewModel;
@@ -313,30 +307,16 @@ public partial class HomePageView : ViewBase
 
     private async void EyeModelLoad(object? sender, RoutedEventArgs e)
     {
-        var topLevelStorageProvider = TopLevel.GetTopLevel(this)!.StorageProvider;
-        var suggestedStartLocation =
-            await topLevelStorageProvider.TryGetFolderFromPathAsync(Utils.ModelsDirectory)!;
-        var file = await topLevelStorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = "Select ONNX Model",
-            AllowMultiple = false,
-            SuggestedStartLocation = suggestedStartLocation, // Falls back to desktop if Models folder hasn't been created yet
-            FileTypeFilter = [OnnxAll]
-        })!;
-
-        if (file.Count == 0) return;
-        if (DataContext is not HomePageViewModel vm) return;
-
-        // Path.AbsolutePath is URI-escaped (spaces -> %20, non-ASCII -> %XX), which File.Exists can't resolve
-        var modelPath = file[0].TryGetLocalPath();
-        if (modelPath is null) return;
-
-        var loaded = await vm.ReloadEyeInference(modelPath);
+        if (DataContext is not HomePageViewModel vm || TopLevel.GetTopLevel(this) is not { } window) return;
+        var result = await vm.ChooseEyeModelAsync(window.StorageProvider);
+        if (result is not { } selection || !IsLoaded || DataContext != vm) return;
+        var (loaded, status) = selection;
         LoadEyeModelText.Text = loaded
-            ? file[0].Name
-            : $"{Baballonia.Assets.Resources.Settings_LogLevel_Error} — {file[0].Name}";
+            ? status
+            : $"{Baballonia.Assets.Resources.Settings_LogLevel_Error} — {status}";
         LoadEyeModelText.Foreground = new SolidColorBrush(loaded ? Colors.Green : Colors.Red);
         await Task.Delay(3000);
+        if (!IsLoaded || DataContext != vm) return;
         LoadEyeModelText.Text = Baballonia.Assets.Resources.Home_Eye_Load_Model;
         LoadEyeModelText.Foreground = new SolidColorBrush(vm.GetBaseHighColor());
     }

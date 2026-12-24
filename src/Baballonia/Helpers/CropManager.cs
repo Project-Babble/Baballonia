@@ -80,46 +80,8 @@ public class CropManager()
 
     public void SelectEntireFrame(Camera camera)
     {
-        // Special BSB2E-like stereo camera logic
-        var halfWidth = MaxSize.Width / 2;
-
-        int x;
-        int y;
-        int width;
-        int height;
-
-        if (halfWidth == MaxSize.Height)
-        {
-            switch (camera)
-            {
-                case Camera.Left:
-                    x = 0;
-                    y = 0;
-                    width = halfWidth - 1;
-                    height = MaxSize.Height - 1;
-                    break;
-                case Camera.Right:
-                    x = halfWidth;
-                    y = 0;
-                    width = halfWidth - 1;
-                    height = MaxSize.Height - 1;
-                    break;
-                default: // Face
-                    x = 0;
-                    y = 0;
-                    width = MaxSize.Width;
-                    height = MaxSize.Width;
-                    break;
-            }
-        }
-        else
-        {
-            x = 0;
-            y = 0;
-            width = MaxSize.Width;
-            height = MaxSize.Height;
-        }
-
-        _cropZone = new RegionOfInterest(x, y, width, height);
+        // The preview has already split stereo input. Its dimensions always
+        // describe the selected camera, even when an individual frame is 2:1.
+        _cropZone = new RegionOfInterest(0, 0, MaxSize.Width, MaxSize.Height);
     }
 }

@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Baballonia.Contracts;
 using Baballonia.Helpers;
@@ -220,6 +221,9 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
         public void ClearPreview()
         {
+            // A newly selected camera starts before its first raw preview. A zero
+            // extent tells the transformer to use the whole frame until then.
+            CropManager.MaxSize = new CameraSize();
             _backBuffer?.Dispose();
             _backBuffer = null;
             var front = Bitmap;
@@ -239,8 +243,12 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
                 _backBuffer = new WriteableBitmap(size, new Vector(96, 96), format, AlphaFormat.Opaque);
             }
 
-            CropManager.MaxSize.Height = size.Height;
-            CropManager.MaxSize.Width = size.Width;
+            // Tracking previews have already been cropped and resized for the model.
+            if (IsCropMode)
+            {
+                CropManager.MaxSize.Height = size.Height;
+                CropManager.MaxSize.Width = size.Width;
+            }
 
             using (var buffer = _backBuffer.Lock())
             {
@@ -320,7 +328,9 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
     private int _messagesSent;
     [ObservableProperty] private string _messagesOutPerSecCount;
 
-    [ObservableProperty] private bool _shouldEnableEyeCalibration;
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RequestVRCalibrationCommand))]
+    private bool _isChoosingEyeModel;
     public TextBlock SelectedCalibrationTextBlock;
 
     public bool IsRunningAsAdmin => Utils.HasAdmin;
@@ -618,14 +628,17 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         model.SelectWholeFrame();
     }
 
-    [RelayCommand]
+    private bool CanRequestVRCalibration() => !IsChoosingEyeModel;
+
+    [RelayCommand(CanExecute = nameof(CanRequestVRCalibration))]
     private async Task RequestVRCalibration()
     {
+        var routine = RequestedVRCalibration;
         var res = await Task.Run(async () =>
             {
                 try
                 {
-                    return await _vrOverlay.EyeTrackingCalibrationRequested(RequestedVRCalibration);
+                    return await _vrOverlay.EyeTrackingCalibrationRequested(routine);
                 }
                 catch (Exception ex)
                 {
@@ -633,6 +646,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
                 }
             }
         );
+        if (_disposed) return;
         if (res.Item1)
         {
             SelectedCalibrationTextBlock.Foreground = new SolidColorBrush(Colors.Green);
@@ -640,12 +654,13 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         else
         {
             SelectedCalibrationTextBlock.Foreground = new SolidColorBrush(Colors.Red);
-            _logger.LogError(res.Item2);
+            _logger.LogError("Calibration failed: {Status}", res.Item2);
         }
 
         var previousText = SelectedCalibrationTextBlock.Text;
         SelectedCalibrationTextBlock.Text = res.Item2;
         await Task.Delay(5000);
+        if (_disposed) return;
         SelectedCalibrationTextBlock.Text = previousText;
         SelectedCalibrationTextBlock.Foreground = new SolidColorBrush(GetBaseHighColor());
     }
@@ -688,17 +703,42 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         }
     }
 
-    public async Task<bool> ReloadEyeInference(string modelPath)
+    internal async Task<(bool success, string status)?> ChooseEyeModelAsync(IStorageProvider storage)
     {
+        if (_disposed || IsChoosingEyeModel || RequestVRCalibrationCommand.IsRunning) return null;
+        IsChoosingEyeModel = true;
+        string? name = null;
         try
         {
+            // The desktop picker can fail before it returns a file, for example
+            // when a Linux session has no working file chooser.
+            using var folder = await storage.TryGetFolderFromPathAsync(Utils.ModelsDirectory);
+            if (_disposed) return null;
+            var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Select ONNX Model",
+                AllowMultiple = false,
+                SuggestedStartLocation = folder,
+                FileTypeFilter = [new FilePickerFileType("ONNX Models") { Patterns = ["*.onnx"] }]
+            });
+            if (files.Count == 0) return null;
+            using var file = files[0];
+            if (_disposed) return null;
+            name = file.Name;
+            var modelPath = file.TryGetLocalPath();
+            if (modelPath == null) return (false, name);
             await _eyePipelineManager.SelectModelAsync(modelPath);
-            return true;
+            return (true, name);
         }
+        catch (OperationCanceledException) { return null; }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Could not load selected eye model {Model}", modelPath);
-            return false;
+            _logger.LogError(ex, "Could not select eye model {Model}", name);
+            return (false, name ?? ex.Message);
+        }
+        finally
+        {
+            IsChoosingEyeModel = false;
         }
     }
 

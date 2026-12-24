@@ -42,11 +42,10 @@ public class ImageTransformer : IImageTransformer, IDisposable
         var width = region?.Width ?? image.Width;
         var height = region?.Height ?? image.Height;
         var validCrop = crop.X >= 0 && crop.Y >= 0 && crop.Width > 0 && crop.Height > 0 &&
-                        crop.Width < width && crop.Height < height &&
                         crop.X <= width - crop.Width && crop.Y <= height - crop.Height;
         // The eye crop is relative to its half of the camera. Compose the two regions
         // before creating a Mat so each eye needs only one native ROI header.
-        if (validCrop)
+        if (validCrop && (crop.Width != width || crop.Height != height))
             region = new Rect((region?.X ?? 0) + crop.X, (region?.Y ?? 0) + crop.Y, crop.Width, crop.Height);
         using var roi = region is { } bounds ? new Mat(image, bounds) : null;
 
