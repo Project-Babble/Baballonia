@@ -19,9 +19,7 @@ using OpenCvSharp;
 using System;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
 using Rect = Avalonia.Rect;
 
@@ -69,7 +67,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         public CameraControllerModel(ILocalSettingsService localSettingsService, IPlatformConnector platformConnector,
             IDeviceEnumerator deviceEnumerator,
             string name, string[] cameras,
-            Camera camera)
+            Camera camera, IEventBus previewEvents)
         {
             _localSettingsService = localSettingsService;
             _platformConnector = platformConnector;
@@ -77,6 +75,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
             Name = name;
             Camera = camera;
+            _previewEvents = previewEvents;
 
             var roi = new RegionOfInterest();
             CameraSettings = new CameraSettings(camera, roi);
@@ -183,28 +182,36 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             Save();
         }
 
-        private enum PreviewMode { Hidden, Crop, Tracking }
-
-        // Only the UI thread changes the mode. Inference reads this one snapshot instead of
-        // touching the view model's bound properties or waiting for the dispatcher.
-        private volatile PreviewMode _previewMode;
+        private readonly IEventBus _previewEvents;
         private bool _previewActive;
-        private long _lastPreviewTick;
+        private CameraPreview? _preview;
         private WriteableBitmap? _backBuffer;
-        private sealed record PreviewFrame(Mat Image, PreviewMode Mode);
-        private PreviewFrame? _pendingPreview;
 
         public void SetPreviewActive(bool active)
         {
+            if (_previewActive == active) return;
             _previewActive = active;
             RefreshPreviewMode();
         }
 
         private void RefreshPreviewMode()
         {
-            _previewMode = !_previewActive || !IsCameraRunning
-                ? PreviewMode.Hidden
-                : IsCropMode ? PreviewMode.Crop : PreviewMode.Tracking;
+            var visible = _previewActive && IsCameraRunning;
+            if (visible && _preview?.IsCropMode == IsCropMode) return;
+
+            _preview?.Dispose();
+            _preview = visible
+                ? new CameraPreview(_previewEvents, Camera, IsCropMode, PresentPreview,
+                    static show => Dispatcher.UIThread.Post(show, DispatcherPriority.Background))
+                : null;
+
+            // Keep the displayed image for layout when scrolling back. The other
+            // bitmap isn't needed until a new frame arrives.
+            if (!visible)
+            {
+                _backBuffer?.Dispose();
+                _backBuffer = null;
+            }
         }
 
         partial void OnIsCameraRunningChanged(bool value)
@@ -216,7 +223,6 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
         public void ClearPreview()
         {
-            Interlocked.Exchange(ref _pendingPreview, null)?.Image.Dispose();
             _backBuffer?.Dispose();
             _backBuffer = null;
             var front = Bitmap;
@@ -224,65 +230,8 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             front?.Dispose();
         }
 
-        public void FaceNewImageUpdateEventHandler(FacePipelineEvents.NewFrameEvent e) =>
-            QueuePreview(e.image, PreviewMode.Crop);
-
-        public void FaceNewTransformedUpdateEventHandler(FacePipelineEvents.NewTransformedFrameEvent e) =>
-            QueuePreview(e.image, PreviewMode.Tracking);
-
-        public void EyeNewImageUpdateEventHandler(EyePipelineEvents.NewFrameEvent e) =>
-            QueuePreview(e.image, PreviewMode.Crop);
-
-        public void EyeNewTransformedUpdateEventHandler(EyePipelineEvents.NewTransformedFrameEvent e) =>
-            QueuePreview(e.image, PreviewMode.Tracking);
-
-        private void QueuePreview(Mat image, PreviewMode mode)
+        private void PresentPreview(Mat image)
         {
-            if (mode != _previewMode)
-                return;
-
-            // Limit only preview copies to 30 Hz. The pipeline disposes its Mat when this
-            // synchronous event returns, so copy just the requested camera now.
-            var now = Stopwatch.GetTimestamp();
-            if (now - _lastPreviewTick < Stopwatch.Frequency / 30 || image.Empty())
-                return;
-            _lastPreviewTick = now;
-
-            Mat copy;
-            if (Camera == Camera.Face)
-            {
-                copy = image.Clone();
-            }
-            else if (image.Channels() == 2)
-            {
-                copy = new Mat();
-                Cv2.ExtractChannel(image, copy, Camera == Camera.Left ? 0 : 1);
-            }
-            else
-            {
-                var width = image.Width / 2;
-                if (width == 0) return;
-                var x = Camera == Camera.Left ? 0 : width;
-                using var half = new Mat(image, new OpenCvSharp.Rect(x, 0, width, image.Height));
-                copy = half.Clone();
-            }
-
-            // A nonempty slot already has a callback queued. Replace its frame rather than
-            // accumulating stale previews if the UI thread is busy.
-            var previous = Interlocked.Exchange(ref _pendingPreview, new PreviewFrame(copy, mode));
-            if (previous == null)
-                Dispatcher.UIThread.Post(PresentPreview, DispatcherPriority.Background);
-            else
-                previous.Image.Dispose();
-        }
-
-        private void PresentPreview()
-        {
-            var pending = Interlocked.Exchange(ref _pendingPreview, null);
-            if (pending == null) return;
-            using var image = pending.Image;
-            if (_previewMode != pending.Mode) return;
-
             var size = new PixelSize(image.Width, image.Height);
             var type = image.Type();
             if (type != MatType.CV_8UC1 && type != MatType.CV_8UC3) return;
@@ -441,11 +390,11 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         var cameraNames = cameras.Keys.ToArray();
 
         LeftCamera = new CameraControllerModel(_localSettings, _platformConnector, _deviceEnumerator, "LeftCamera",
-            cameraNames, Camera.Left);
+            cameraNames, Camera.Left, _eyePipelineEventBus);
         RightCamera = new CameraControllerModel(_localSettings, _platformConnector, _deviceEnumerator, "RightCamera",
-            cameraNames, Camera.Right);
+            cameraNames, Camera.Right, _eyePipelineEventBus);
         FaceCamera = new CameraControllerModel(_localSettings, _platformConnector, _deviceEnumerator, "FaceCamera",
-            cameraNames, Camera.Face);
+            cameraNames, Camera.Face, _facePipelineEventBus);
 
         FaceCamera.PropertyChanged += CameraControllerModel_PropertyChanged;
         LeftCamera.PropertyChanged += CameraControllerModel_PropertyChanged;
@@ -455,18 +404,6 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         OnCameraModelUpdate(LeftCamera);
         OnCameraModelUpdate(RightCamera);
 
-        _facePipelineEventBus.Subscribe<FacePipelineEvents.NewFrameEvent>(FaceCamera.FaceNewImageUpdateEventHandler);
-        _facePipelineEventBus.Subscribe<FacePipelineEvents.NewTransformedFrameEvent>(FaceCamera
-            .FaceNewTransformedUpdateEventHandler);
-
-        _eyePipelineEventBus.Subscribe<EyePipelineEvents.NewFrameEvent>(LeftCamera.EyeNewImageUpdateEventHandler);
-        _eyePipelineEventBus.Subscribe<EyePipelineEvents.NewTransformedFrameEvent>(LeftCamera
-            .EyeNewTransformedUpdateEventHandler);
-
-        _eyePipelineEventBus.Subscribe<EyePipelineEvents.NewFrameEvent>(RightCamera.EyeNewImageUpdateEventHandler);
-        _eyePipelineEventBus.Subscribe<EyePipelineEvents.NewTransformedFrameEvent>(RightCamera
-            .EyeNewTransformedUpdateEventHandler);
-
         _facePipelineEventBus.Subscribe<FacePipelineEvents.ExceptionEvent>(FacePipelineExceptionHandler);
         _eyePipelineEventBus.Subscribe<EyePipelineEvents.ExceptionEvent>(EyePipelineExceptionHandler);
 
@@ -475,12 +412,12 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         _ = TryStartCamerasAsync();
     }
 
-    public void SetPreviewActive(bool active)
+    public void SetPreviewActive(bool face, bool left, bool right)
     {
         if (_disposed) return;
-        FaceCamera.SetPreviewActive(active);
-        LeftCamera.SetPreviewActive(active);
-        RightCamera.SetPreviewActive(active);
+        FaceCamera.SetPreviewActive(face);
+        LeftCamera.SetPreviewActive(left);
+        RightCamera.SetPreviewActive(right);
     }
 
     private void CameraControllerModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -528,6 +465,12 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
     private void EyePipelineExceptionHandler(EyePipelineEvents.ExceptionEvent e)
     {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => EyePipelineExceptionHandler(e));
+            return;
+        }
+        if (_disposed) return;
         LeftCamera.StartButtonEnabled = true;
         LeftCamera.StopButtonEnabled = false;
         LeftCamera.IsCameraRunning = false;
@@ -539,6 +482,12 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
     private void FacePipelineExceptionHandler(FacePipelineEvents.ExceptionEvent e)
     {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => FacePipelineExceptionHandler(e));
+            return;
+        }
+        if (_disposed) return;
         FaceCamera.StartButtonEnabled = true;
         FaceCamera.StopButtonEnabled = false;
 
@@ -753,23 +702,11 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
     private void CleanupResources()
     {
         if (_disposed) return;
-        SetPreviewActive(false);
+        SetPreviewActive(false, false, false);
         _disposed = true;
         FaceCamera.CamViewMode = CamViewMode.Tracking;
         LeftCamera.CamViewMode = CamViewMode.Tracking;
         RightCamera.CamViewMode = CamViewMode.Tracking;
-
-        _facePipelineEventBus.Unsubscribe<FacePipelineEvents.NewFrameEvent>(FaceCamera.FaceNewImageUpdateEventHandler);
-        _facePipelineEventBus.Unsubscribe<FacePipelineEvents.NewTransformedFrameEvent>(FaceCamera
-            .FaceNewTransformedUpdateEventHandler);
-
-        _eyePipelineEventBus.Unsubscribe<EyePipelineEvents.NewFrameEvent>(LeftCamera.EyeNewImageUpdateEventHandler);
-        _eyePipelineEventBus.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(LeftCamera
-            .EyeNewTransformedUpdateEventHandler);
-
-        _eyePipelineEventBus.Unsubscribe<EyePipelineEvents.NewFrameEvent>(RightCamera.EyeNewImageUpdateEventHandler);
-        _eyePipelineEventBus.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(RightCamera
-            .EyeNewTransformedUpdateEventHandler);
 
         _facePipelineEventBus.Unsubscribe<FacePipelineEvents.ExceptionEvent>(FacePipelineExceptionHandler);
         _eyePipelineEventBus.Unsubscribe<EyePipelineEvents.ExceptionEvent>(EyePipelineExceptionHandler);

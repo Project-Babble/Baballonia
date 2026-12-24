@@ -57,7 +57,7 @@
       </StackPanel>
 
       <!--  Eye Expressions Expander  -->
-      <Expander Margin="0,12,0,0" HorizontalAlignment="Stretch">
+      <Expander x:Name="EyeGroup" Margin="0,12,0,0" HorizontalAlignment="Stretch">
         <Expander.Header>
           <TextBlock FontWeight="SemiBold" Text="{x:Static assets:Resources.Calibration_Eye_Expressions_Header}" />
         </Expander.Header>
@@ -98,7 +98,7 @@
       </Expander>
 
       <!--  Cheek Expressions Expander  -->
-      <Expander Margin="0,12,0,0" HorizontalAlignment="Stretch">
+      <Expander x:Name="CheekGroup" Margin="0,12,0,0" HorizontalAlignment="Stretch">
         <Expander.Header>
           <TextBlock FontWeight="SemiBold" Text="{x:Static assets:Resources.Calibration_Cheek_Expressions_Header}" />
         </Expander.Header>
@@ -138,7 +138,7 @@
       </Expander>
 
       <!--  Jaw Expressions Expander  -->
-      <Expander Margin="0,12,0,0" HorizontalAlignment="Stretch">
+      <Expander x:Name="JawGroup" Margin="0,12,0,0" HorizontalAlignment="Stretch">
         <Expander.Header>
           <TextBlock FontWeight="SemiBold" Text="{x:Static assets:Resources.Calibration_Jaw_Expressions_Header}" />
         </Expander.Header>
@@ -178,7 +178,7 @@
       </Expander>
 
       <!--  Nose Expressions Expander  -->
-      <Expander Margin="0,12,0,0" HorizontalAlignment="Stretch">
+      <Expander x:Name="NoseGroup" Margin="0,12,0,0" HorizontalAlignment="Stretch">
         <Expander.Header>
           <TextBlock FontWeight="SemiBold" Text="{x:Static assets:Resources.Calibration_Nose_Expressions_Header}" />
         </Expander.Header>
@@ -218,7 +218,7 @@
       </Expander>
 
       <!--  Mouth Expressions Expander  -->
-      <Expander Margin="0,12,0,0" HorizontalAlignment="Stretch">
+      <Expander x:Name="MouthGroup" Margin="0,12,0,0" HorizontalAlignment="Stretch">
         <Expander.Header>
           <TextBlock FontWeight="SemiBold" Text="{x:Static assets:Resources.Calibration_Mouth_Expressions_Header}" />
         </Expander.Header>
@@ -258,7 +258,7 @@
       </Expander>
 
       <!--  Tongue Expressions Expander  -->
-      <Expander Margin="0,12,0,0" HorizontalAlignment="Stretch">
+      <Expander x:Name="TongueGroup" Margin="0,12,0,0" HorizontalAlignment="Stretch">
         <Expander.Header>
           <TextBlock FontWeight="SemiBold" Text="{x:Static assets:Resources.Calibration_Tongue_Expressions_Header}" />
         </Expander.Header>

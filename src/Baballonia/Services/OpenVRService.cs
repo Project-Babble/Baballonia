@@ -5,84 +5,95 @@ using Valve.VR;
 
 namespace Baballonia.Services;
 
-public class OpenVRService(ILogger<OpenVRService> logger)
+public class OpenVRService
 {
-    //app key needed for vrmanifest
     private const string ApplicationKey = "projectbabble.Baballonia";
-    private bool _isAutoStartReady;
+    private static readonly object RuntimeLock = new();
+    private readonly ILogger<OpenVRService> _logger;
+    private readonly Runtime _runtime;
+    private bool _manifestRegistered;
 
-    //AutoStart function
-    public bool AutoStart()
+    public OpenVRService(ILogger<OpenVRService> logger) : this(logger, new Runtime()) { }
+
+    internal OpenVRService(ILogger<OpenVRService> logger, Runtime runtime)
     {
-        // Checking if SteamVR is open in the background
-        EVRInitError error = EVRInitError.None;
-        OpenVR.Init(ref error, EVRApplicationType.VRApplication_Background);
-
-        if (error != EVRInitError.None)
-        {
-            logger.LogWarning("Failed to Enable SteamVR AutoStart: {0}", error);
-            _isAutoStartReady = false;
-            return _isAutoStartReady;
-        }
-
-        // Trying to check for and find the manifest.vrmanifest file using the exe's directory
-        string? fullManifestPath = Path.GetDirectoryName(AppContext.BaseDirectory);
-        if (fullManifestPath == null)
-        {
-            throw new Exception("Can not find the executable Path");
-        }
-        var VRManifestPath = Path.GetFullPath(Path.Combine(fullManifestPath, "manifest.vrmanifest"));
-
-        // Checking if the manifest is registered and if anything went wrong
-        var VRManifestRegResult = OpenVR.Applications.AddApplicationManifest(VRManifestPath, false);
-        if(VRManifestRegResult != EVRApplicationError.None)
-        {
-            logger.LogWarning("Failed to register vrmanifest: {0}", VRManifestRegResult);
-            _isAutoStartReady = false;
-            return _isAutoStartReady;
-        }
-        // Checking if the application in the vrmanifest is valid
-        var ApplicationCheck = OpenVR.Applications.IsApplicationInstalled(ApplicationKey);
-        logger.LogDebug("checking for application {0}", ApplicationCheck);
-
-        logger.LogInformation("Successfully Added to SteamVR startup apps");
-
-        _isAutoStartReady = true;
-        return _isAutoStartReady;
+        _logger = logger;
+        _runtime = runtime;
     }
 
-    // Checking to see if autostart is ready
+    internal class Runtime
+    {
+        internal virtual EVRInitError Init()
+        {
+            var error = EVRInitError.None;
+            OpenVR.Init(ref error, EVRApplicationType.VRApplication_Background);
+            return error;
+        }
+
+        internal virtual void Shutdown() => OpenVR.Shutdown();
+        internal virtual EVRApplicationError Register() =>
+            OpenVR.Applications.AddApplicationManifest(Path.Combine(AppContext.BaseDirectory, "manifest.vrmanifest"), false);
+        internal virtual bool GetAutoLaunch() => OpenVR.Applications.GetApplicationAutoLaunch(ApplicationKey);
+        internal virtual EVRApplicationError SetAutoLaunch(bool value) =>
+            OpenVR.Applications.SetApplicationAutoLaunch(ApplicationKey, value);
+    }
+
+    // OpenVR owns process-wide interface pointers. Serialize activation and settings
+    // operations and release the native client between them. The manifest is persistent.
+    private bool WithRuntime(Func<bool> operation)
+    {
+        lock (RuntimeLock)
+        {
+            var error = _runtime.Init();
+            if (error != EVRInitError.None)
+            {
+                _manifestRegistered = false;
+                _logger.LogWarning("Failed to initialize SteamVR AutoStart: {Error}", error);
+                return false;
+            }
+
+            try { return operation(); }
+            finally { _runtime.Shutdown(); }
+        }
+    }
+
+    private bool RegisterManifest()
+    {
+        var result = _runtime.Register();
+        _manifestRegistered = result == EVRApplicationError.None;
+        if (_manifestRegistered)
+            _logger.LogInformation("Successfully added to SteamVR startup apps");
+        else
+            _logger.LogWarning("Failed to register vrmanifest: {Error}", result);
+        return _manifestRegistered;
+    }
+
+    public bool AutoStart() => WithRuntime(RegisterManifest);
+
     public void CheckIfReadyIfIsnt()
     {
-        if (_isAutoStartReady) return;
-
-        try
+        lock (RuntimeLock)
         {
-            AutoStart();
-        }
-        catch (Exception e)
-        {
-            logger.LogWarning("DLL not found! Your current OS might not be supported for SteamVR AutoStart", e);
+            if (_manifestRegistered) return;
+            try { AutoStart(); }
+            catch (Exception e) { _logger.LogWarning(e, "SteamVR AutoStart unavailable"); }
         }
     }
 
-    //bool for checking, getting, and setting the application key for auto launch
     public bool SteamvrAutoStart
     {
-        get => _isAutoStartReady && OpenVR.Applications.GetApplicationAutoLaunch(ApplicationKey);
-        set
+        get
         {
-            if (!_isAutoStartReady && !AutoStart())
-            {
-                logger.LogError("Failed to change SteamVR AutoStart setting. OpenVR could not be Configured.");
-                return;
-            }
-
-            var SetAutoStartResult = OpenVR.Applications.SetApplicationAutoLaunch(ApplicationKey, value);
-            if (SetAutoStartResult != EVRApplicationError.None)
-            {
-                logger.LogError("Failed to set SteamVR Auto Start: {0}", SetAutoStartResult);
-            }
+            lock (RuntimeLock)
+                return _manifestRegistered && WithRuntime(_runtime.GetAutoLaunch);
         }
+        set => WithRuntime(() =>
+        {
+            if (!_manifestRegistered && !RegisterManifest()) return false;
+            var result = _runtime.SetAutoLaunch(value);
+            if (result != EVRApplicationError.None)
+                _logger.LogError("Failed to set SteamVR Auto Start: {Error}", result);
+            return result == EVRApplicationError.None;
+        });
     }
 }

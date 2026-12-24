@@ -15,6 +15,18 @@ using System.Threading;
 
 namespace Baballonia.ViewModels.SplitViewPane;
 
+[Flags]
+internal enum PreviewGroup
+{
+    None = 0,
+    Eye = 1,
+    Cheek = 2,
+    Jaw = 4,
+    Nose = 8,
+    Mouth = 16,
+    Tongue = 32
+}
+
 public partial class CalibrationViewModel : ViewModelBase, IDisposable
 {
     public ObservableCollection<SliderBindableSetting> EyeSettings { get; set; }
@@ -31,11 +43,13 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
     private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private float[]? _latestEye;
     private float[]? _latestFace;
+    private float[]? _displayedEye;
+    private float[]? _displayedFace;
+    private PreviewGroup _visibleGroups;
     private bool _refreshingBounds;
     private bool _disposed;
 
-    private readonly Dictionary<string, int> _eyeKeyIndexMap;
-    private readonly Dictionary<string, int> _faceKeyIndexMap;
+    private readonly (PreviewGroup Group, SliderBindableSetting Setting, int Index)[] _faceSliders;
 
     // Sensitivity sliders and reset buttons are disabled while auto-calibration drives the bounds
     [ObservableProperty]
@@ -125,26 +139,17 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
             new("TongueTwistRight")
         ];
 
-        // Convert dictionary order into index mapping
-        _eyeKeyIndexMap = new Dictionary<string, int>
-        {
-            { "LeftEyeX", 0 },
-            { "LeftEyeY", 1 },
-            { "LeftEyeLid", 2 },
-            //{ "LeftEyeWiden", },
-            //{ "LeftEyeLower",  },
-            //{ "LeftEyeBrow", },
-            { "RightEyeX", 3 },
-            { "RightEyeY", 4 },
-            { "RightEyeLid", 5 },
-            //{ "RightEyeWiden", },
-            //{ "RightEyeLower",  },
-            //{ "RightEyeBrow", },
-        };
-
-        _faceKeyIndexMap = ParameterSenderService.FaceExpressionMap.Keys
-            .Select((key, index) => new { key, index })
-            .ToDictionary(x => x.key, x => x.index);
+        // Resolve model indices once. The slider order need not match the OSC order.
+        var indices = ParameterSenderService.FaceExpressionMap.Keys.Index()
+            .ToDictionary(pair => pair.Item, pair => pair.Index);
+        _faceSliders =
+        [
+            .. CheekSettings.Select(s => (PreviewGroup.Cheek, s, indices[s.Name])),
+            .. MouthSettings.Select(s => (PreviewGroup.Mouth, s, indices[s.Name])),
+            .. JawSettings.Select(s => (PreviewGroup.Jaw, s, indices[s.Name])),
+            .. NoseSettings.Select(s => (PreviewGroup.Nose, s, indices[s.Name])),
+            .. TongueSettings.Select(s => (PreviewGroup.Tongue, s, indices[s.Name]))
+        ];
 
         foreach (var setting in AllSettings())
             setting.PropertyChanged += OnSettingChanged;
@@ -157,7 +162,6 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
         LoadInitialSettings();
         _settingsService.Load(this);
         _previewTimer.Tick += RefreshPreview;
-        _previewTimer.Start();
     }
 
     private IEnumerable<SliderBindableSetting> AllSettings() =>
@@ -188,76 +192,61 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
     private void ExpressionUpdateHandler(ProcessingLoopService.Expressions expressions)
     {
         if (expressions.FaceExpression != null)
-            Interlocked.Exchange(ref _latestFace, expressions.FaceExpression);
+            Volatile.Write(ref _latestFace, expressions.FaceExpression);
         if (expressions.EyeExpression != null)
-            Interlocked.Exchange(ref _latestEye, expressions.EyeExpression);
+            Volatile.Write(ref _latestEye, expressions.EyeExpression);
+    }
+
+    internal void SetPreviewGroups(PreviewGroup groups)
+    {
+        if (_disposed || _visibleGroups == groups) return;
+        _visibleGroups = groups;
+        if (groups == PreviewGroup.None)
+        {
+            _previewTimer.Stop();
+            return;
+        }
+
+        // Render newly expanded groups even if the camera has since stopped.
+        _displayedEye = _displayedFace = null;
+        RefreshPreview(null, EventArgs.Empty);
+        _previewTimer.Start();
     }
 
     private void RefreshPreview(object? sender, EventArgs e)
     {
-        if (Interlocked.Exchange(ref _latestFace, null) is { } face)
+        if ((_visibleGroups & ~PreviewGroup.Eye) != 0 &&
+            Volatile.Read(ref _latestFace) is { } face && face != _displayedFace)
         {
-            ApplyCurrentFaceExpressionValues(face, CheekSettings);
-            ApplyCurrentFaceExpressionValues(face, MouthSettings);
-            ApplyCurrentFaceExpressionValues(face, JawSettings);
-            ApplyCurrentFaceExpressionValues(face, NoseSettings);
-            ApplyCurrentFaceExpressionValues(face, TongueSettings);
+            _displayedFace = face;
+            foreach (var (group, setting, index) in _faceSliders)
+                if ((_visibleGroups & group) != 0 && index < face.Length)
+                    UpdateSlider(setting, face[index]);
         }
-        if (Interlocked.Exchange(ref _latestEye, null) is { } eye)
-            ApplyCurrentEyeExpressionValues(eye, EyeSettings);
+        if ((_visibleGroups & PreviewGroup.Eye) != 0 &&
+            Volatile.Read(ref _latestEye) is { } eye && eye != _displayedEye)
+        {
+            _displayedEye = eye;
+            if (eye.Length > 2) UpdateSlider(EyeSettings[0], eye[2]);
+            if (eye.Length > 5) UpdateSlider(EyeSettings[1], eye[5]);
+        }
     }
 
     private void OnSettingChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (_refreshingBounds || sender is not SliderBindableSetting setting || _calibrationService.AutoCalibrationEnabled) return;
+        if (e.PropertyName is not (nameof(SliderBindableSetting.Lower) or nameof(SliderBindableSetting.Upper)) ||
+            _refreshingBounds || sender is not SliderBindableSetting setting || _calibrationService.AutoCalibrationEnabled) return;
 
-        if (e.PropertyName is nameof(SliderBindableSetting.Lower))
-        {
-            _calibrationService.SetExpression(setting.Name + "Lower", setting.Lower);
-        }
-
-        if (e.PropertyName is nameof(SliderBindableSetting.Upper))
-        {
-            _calibrationService.SetExpression(setting.Name + "Upper", setting.Upper);
-        }
+        _calibrationService.SetExpression(setting.Name + e.PropertyName,
+            e.PropertyName == nameof(SliderBindableSetting.Lower) ? setting.Lower : setting.Upper);
     }
 
-    private void ApplyCurrentEyeExpressionValues(float[] values, IEnumerable<SliderBindableSetting> settings)
+    private void UpdateSlider(SliderBindableSetting setting, float weight)
     {
-        foreach (var setting in settings)
-        {
-            if (_eyeKeyIndexMap.TryGetValue(setting.Name, out var index)
-                && index < values.Length)
-            {
-                RefreshAutoCalibrationUpper(setting);
-
-                var weight = values[index];
-                var val = Math.Clamp(
-                    weight.Remap(setting.Lower, setting.Upper, setting.Min, setting.Max),
-                    setting.Min,
-                    setting.Max);
-                setting.CurrentExpression = val;
-            }
-        }
-    }
-
-    private void ApplyCurrentFaceExpressionValues(float[] values, IEnumerable<SliderBindableSetting> settings)
-    {
-        foreach (var setting in settings)
-        {
-            if (_faceKeyIndexMap.TryGetValue(setting.Name, out var index)
-                && index < values.Length)
-            {
-                RefreshAutoCalibrationUpper(setting);
-
-                var weight = values[index];
-                var val = Math.Clamp(
-                    weight.Remap(setting.Lower, setting.Upper, setting.Min, setting.Max),
-                    setting.Min,
-                    setting.Max);
-                setting.CurrentExpression = val;
-            }
-        }
+        RefreshAutoCalibrationUpper(setting);
+        setting.CurrentExpression = Math.Clamp(
+            weight.Remap(setting.Lower, setting.Upper, setting.Min, setting.Max),
+            setting.Min, setting.Max);
     }
 
     private void RefreshAutoCalibrationUpper(SliderBindableSetting setting)

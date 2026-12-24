@@ -23,6 +23,8 @@ public partial class HomePageView : ViewBase
 
     private bool _isLayoutUpdating;
     private Window? _previewWindow;
+    private HomePageViewModel? _previewModel;
+    private Rect? _faceViewport, _leftViewport, _rightViewport;
 
     private readonly IDeviceEnumerator _deviceEnumerator;
     private readonly ILocalSettingsService _localSettings;
@@ -32,6 +34,25 @@ public partial class HomePageView : ViewBase
         _deviceEnumerator = deviceEnumerator;
         _localSettings = localSettings;
         InitializeComponent();
+
+        FaceViewBox.EffectiveViewportChanged += (_, e) =>
+        {
+            _faceViewport = e.EffectiveViewport;
+            UpdatePreviewVisibility();
+        };
+        LeftViewBox.EffectiveViewportChanged += (_, e) =>
+        {
+            _leftViewport = e.EffectiveViewport;
+            UpdatePreviewVisibility();
+        };
+        RightViewBox.EffectiveViewportChanged += (_, e) =>
+        {
+            _rightViewport = e.EffectiveViewport;
+            UpdatePreviewVisibility();
+        };
+        FaceViewBox.SizeChanged += (_, _) => UpdatePreviewVisibility();
+        LeftViewBox.SizeChanged += (_, _) => UpdatePreviewVisibility();
+        RightViewBox.SizeChanged += (_, _) => UpdatePreviewVisibility();
 
         if (Utils.IsSupportedDesktopOS)
         {
@@ -145,6 +166,7 @@ public partial class HomePageView : ViewBase
         {
             if (DataContext is not HomePageViewModel vm) return;
 
+            _previewModel = vm;
             _previewWindow = TopLevel.GetTopLevel(this) as Window;
             if (_previewWindow != null)
                 _previewWindow.PropertyChanged += OnPreviewWindowChanged;
@@ -162,7 +184,8 @@ public partial class HomePageView : ViewBase
             if (_previewWindow != null)
                 _previewWindow.PropertyChanged -= OnPreviewWindowChanged;
             _previewWindow = null;
-            (DataContext as HomePageViewModel)?.SetPreviewActive(false);
+            _previewModel?.SetPreviewActive(false, false, false);
+            _previewModel = null;
         };
     }
 
@@ -177,8 +200,17 @@ public partial class HomePageView : ViewBase
         // Tracking keeps running when the desktop window is minimized or hidden in the tray.
         var visible = _previewWindow == null ||
                       (_previewWindow.IsVisible && _previewWindow.WindowState != WindowState.Minimized);
-        (DataContext as HomePageViewModel)?.SetPreviewActive(visible);
+        _previewModel?.SetPreviewActive(
+            visible && InViewport(FaceViewBox.Bounds.Size, _faceViewport),
+            visible && InViewport(LeftViewBox.Bounds.Size, _leftViewport),
+            visible && InViewport(RightViewBox.Bounds.Size, _rightViewport));
     }
+
+    // Avalonia reports the viewport in each Viewbox's local coordinates. A preview
+    // without a source needs its first frame before the Viewbox has a measurable size.
+    internal static bool InViewport(Size size, Rect? viewport) =>
+        viewport == null || size.Width <= 0 || size.Height <= 0 ||
+        new Rect(size).Intersects(viewport.Value);
 
     private void SetupCropEvents(HomePageViewModel.CameraControllerModel model, Image image)
     {

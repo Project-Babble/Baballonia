@@ -26,8 +26,8 @@ public class LogFileProvider : ILoggerProvider
             var logFileName = $"baballonia_desktop.{timestamp}.log";
             var logPath = Path.Combine(Utils.UserAccessibleDataDirectory, logFileName);
 
-            var file = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 4096,
-                FileOptions.WriteThrough);
+            // Flush each line to the OS for live readers without forcing a disk sync per message.
+            var file = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
             _writer = new StreamWriter(file);
         }
         catch
@@ -78,7 +78,7 @@ public class LogFileProvider : ILoggerProvider
     {
         if (_writer != null)
         {
-            return _loggers.GetOrAdd(categoryName, name => new LogFileLogger(name, _writer));
+            return _loggers.GetOrAdd(categoryName, static (name, writer) => new LogFileLogger(name, writer), _writer);
         }
 
         return NullLogger.Instance;
@@ -87,6 +87,10 @@ public class LogFileProvider : ILoggerProvider
     public void Dispose()
     {
         _loggers.Clear();
-        _writer?.Dispose();
+        if (_writer != null)
+        {
+            lock (_writer)
+                _writer.Dispose();
+        }
     }
 }

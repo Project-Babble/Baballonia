@@ -60,25 +60,21 @@
 
     <controls:ContentExample Grid.Row="2">
       <ScrollViewer
-          x:Name="LogScroller"
           HorizontalScrollBarVisibility="Auto"
           IsTabStop="False"
           VerticalScrollBarVisibility="Auto">
-        <StackPanel
-            HorizontalAlignment="Stretch"
-            VerticalAlignment="Stretch"
-            Orientation="Vertical">
-          <ItemsControl
-              HorizontalAlignment="Stretch"
-              VerticalAlignment="Stretch"
-              ItemsSource="{Binding View.FilteredLog}">
-            <ItemsControl.ItemTemplate>
-              <DataTemplate>
-                <TextBlock Text="{Binding}" />
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
-        </StackPanel>
+        <ItemsControl x:Name="LogItems">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <VirtualizingStackPanel />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="x:String">
+              <TextBlock Text="{Binding}" />
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
       </ScrollViewer>
     </controls:ContentExample>
   </Grid>

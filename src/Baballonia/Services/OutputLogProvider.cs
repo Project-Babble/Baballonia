@@ -10,15 +10,15 @@ public sealed class OutputLogProvider : ILoggerProvider
     private readonly ConcurrentDictionary<string, OutputPageLogger> _loggers =
         new(StringComparer.OrdinalIgnoreCase);
 
-    private readonly Dispatcher _dispatcher;
+    private readonly OutputLogQueue _queue;
 
     public OutputLogProvider(Dispatcher dispatcher)
     {
-        _dispatcher = dispatcher;
+        _queue = new OutputLogQueue(dispatcher);
     }
 
     public ILogger CreateLogger(string categoryName) =>
-        _loggers.GetOrAdd(categoryName, name => new OutputPageLogger(name, _dispatcher));
+        _loggers.GetOrAdd(categoryName, static (name, queue) => new OutputPageLogger(name, queue), _queue);
 
     public void Dispose() => _loggers.Clear();
 }
