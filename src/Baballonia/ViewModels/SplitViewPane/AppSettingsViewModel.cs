@@ -7,7 +7,6 @@ using Baballonia.Services;
 using Baballonia.Services.Inference;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.Extensions.Logging;
-using OscCore;
 using System;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -25,8 +24,11 @@ public partial class AppSettingsViewModel : ViewModelBase, IDisposable
     [property: SavedSetting("AppSettings_RecenterAddress", "/avatar/parameters/etvr_recenter")]
     private string _recenterAddress;
 
+    // Save(this) persists every [SavedSetting], even when the text box contains an invalid edit.
+    // Keep this field out of that bulk save and commit it only after validating the OSC address.
+    private const string OscPrefixKey = "AppSettings_OSCPrefix";
+
     [ObservableProperty]
-    [property: SavedSetting("AppSettings_OSCPrefix", "")]
     private string _oscPrefix;
 
     [ObservableProperty]
@@ -125,6 +127,7 @@ public partial class AppSettingsViewModel : ViewModelBase, IDisposable
         _logger = logger;
         _calibrationService = calibrationService;
         _localSettingsService.Load(this);
+        OscPrefix = _localSettingsService.ReadSetting(OscPrefixKey, "");
 
         LogLevel = _localSettingsService.ReadSetting("AppSettings_LogLevel", "Debug");
 
@@ -160,7 +163,7 @@ public partial class AppSettingsViewModel : ViewModelBase, IDisposable
 
     private void OnSettingsChanged(object? sender, PropertyChangedEventArgs args)
     {
-        if (args.PropertyName == nameof(OscPrefixBackgroundColor))
+        if (args.PropertyName is nameof(OscPrefixBackgroundColor) or nameof(OscPrefix))
             return;
 
         _localSettingsService.Save(this);
@@ -195,14 +198,11 @@ public partial class AppSettingsViewModel : ViewModelBase, IDisposable
 
     partial void OnOscPrefixChanged(string value)
     {
-        // 1) A valid OSC prefix is also a valid message itself
-        // IE: /foo/bar + /cheekPuffLeft
-        // 2) Empty strings are also valid, IE no prefix
-        _isOscPrefixValid = OscMessage.TryParse(value, out _) || string.IsNullOrEmpty(value);
+        _isOscPrefixValid = TrackingOscPackets.IsValidPrefix(value);
 
         if (_isOscPrefixValid)
         {
-            _localSettingsService.SaveSetting("AppSettings_OSCPrefix", value);
+            _localSettingsService.SaveSetting(OscPrefixKey, value);
             SetOscPrefixBackgroundColor(Application.Current!.ActualThemeVariant);
             return;
         }

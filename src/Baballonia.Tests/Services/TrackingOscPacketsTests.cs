@@ -16,6 +16,36 @@ namespace Baballonia.Tests.Services;
 public sealed class TrackingOscPacketsTests
 {
     [TestMethod]
+    [DataRow("/avatar/parameters/")]
+    [DataRow("/avatar ")]
+    [DataRow("foobar")]
+    public void InvalidSavedPrefixKeepsBothChannelSetsUsable(string invalid)
+    {
+        Assert.IsFalse(TrackingOscPackets.IsValidPrefix(invalid));
+        foreach (var previous in new string[] { null, "/avatar/parameters" })
+        {
+            var prefix = TrackingOscPackets.ResolvePrefix(invalid, previous);
+            Assert.AreEqual(previous ?? "", prefix);
+            foreach (var map in new[] { ParameterSenderService.EyeExpressionMap, ParameterSenderService.FaceExpressionMap })
+            {
+                var channels = TrackingOscPackets.CreateChannels(map, prefix);
+                Assert.AreEqual(map.Count, channels.Length);
+                foreach (var (name, packet) in channels)
+                    CollectionAssert.AreEqual(new OscMessage(prefix + map[name], 0f).ToByteArray(), packet);
+            }
+        }
+    }
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("/avatar/parameters")]
+    public void ValidPrefixReplacesPreviousRoute(string prefix)
+    {
+        Assert.IsTrue(TrackingOscPackets.IsValidPrefix(prefix));
+        Assert.AreEqual(prefix, TrackingOscPackets.ResolvePrefix(prefix, "/old"));
+    }
+
+    [TestMethod]
     public void ReusedChannelsMatchOscCoreForEveryAddressAndPrefix()
     {
         foreach (var map in new[] { ParameterSenderService.EyeExpressionMap, ParameterSenderService.FaceExpressionMap })

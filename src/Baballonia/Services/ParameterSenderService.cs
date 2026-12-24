@@ -4,6 +4,7 @@ using Baballonia.Models;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OscCore;
+using OscCore.Address;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
@@ -172,7 +173,8 @@ public class ParameterSenderService : BackgroundService
         // triggers another refresh. Other settings implementations may not track it.
         var revision = (_localSettingsService as LocalSettingsService)?.Revision;
         if (revision.HasValue && _appliedRevision == revision) return;
-        var prefix = _localSettingsService.ReadSetting<string>("AppSettings_OSCPrefix") ?? "";
+        var prefix = TrackingOscPackets.ResolvePrefix(
+            _localSettingsService.ReadSetting<string>("AppSettings_OSCPrefix") ?? "", _prefix);
         if (_prefix != prefix)
         {
             _eyes = TrackingOscPackets.CreateChannels(EyeExpressionMap, prefix);
@@ -286,6 +288,14 @@ public class ParameterSenderService : BackgroundService
 // arguments change, avoiding per-frame boxing, address encoding and byte array allocations.
 internal static class TrackingOscPackets
 {
+    // Validate a complete channel. A trailing slash can turn a prefix into an
+    // invalid address when the next segment is appended.
+    public static bool IsValidPrefix(string prefix) => OscAddress.IsValidAddressPattern(prefix + "/LeftEyeX");
+
+    // Older settings pages could persist invalid edits. Don't let one block all outputs.
+    public static string ResolvePrefix(string prefix, string? previous) =>
+        prefix == previous || IsValidPrefix(prefix) ? prefix : previous ?? "";
+
     public static (string Name, byte[] Packet)[] CreateChannels(Dictionary<string, string> map, string prefix) =>
         map.Select(p => (p.Key, new OscMessage(prefix + p.Value, 0f).ToByteArray())).ToArray();
 
