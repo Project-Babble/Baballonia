@@ -142,7 +142,7 @@ public sealed partial class NativeVrcftService(
             OnUiThread(() =>
             {
                 IsRunning = true;
-                Status = Resources.Apps_BundledVrcft_Status_Waiting;
+                Status ??= Resources.Apps_BundledVrcft_Status_Waiting;
             });
         }
         catch (Exception e)
@@ -268,7 +268,10 @@ public sealed partial class NativeVrcftService(
             _recvService = null;
         }
 
-        // Parameters are static; make them all irrelevant so the current avatar isn't sent on the next start
+        // VRCFT keeps both avatar relevance and the last frame in statics. After a mode switch,
+        // one camera may be off, so its last gaze or expression must not survive the restart.
+        UnifiedTracking.Data = new UnifiedTrackingData();
+        ParameterSenderService.AllParametersRelevantStatic = false;
         var noAvatar = new NullAvatarDef("None", "none");
         foreach (var parameter in UnifiedTracking.AllParameters)
         {
@@ -320,7 +323,17 @@ public sealed partial class NativeVrcftService(
 
     private void CheckForExternalVrcft()
     {
-        var processes = Process.GetProcessesByName("VRCFaceTracking");
+        Process[] processes;
+        try
+        {
+            processes = Process.GetProcessesByName("VRCFaceTracking");
+        }
+        catch (Exception ex)
+        {
+            // Process enumeration is advisory. A timer callback exception would terminate the app.
+            logger.LogDebug(ex, "Could not check for a standalone VRCFaceTracking process");
+            return;
+        }
         var detected = processes.Length > 0;
         foreach (var process in processes)
         {
@@ -337,7 +350,11 @@ public sealed partial class NativeVrcftService(
             logger.LogWarning("VRCFaceTracking is running while native VRCFaceTracking is enabled. VRChat will receive parameters twice.");
         }
 
-        OnUiThread(() => ExternalVrcftDetected = detected);
+        OnUiThread(() =>
+        {
+            if (_externalVrcftTimer != null)
+                ExternalVrcftDetected = detected;
+        });
     }
 
     // Bound to the settings page, so property changes must be raised on the UI thread

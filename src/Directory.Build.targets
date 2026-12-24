@@ -1,0 +1,9 @@
+<Project>
+  <!-- The pinned VRCFT listener throws from an async void callback when OSCQuery
+       stops. Use the cancellable implementation until the submodule handles shutdown. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'VRCFaceTracking.Core'">
+    <Compile Remove="OSC/Query/HttpHandler.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)compat/VRCFaceTracking.Core/HttpHandler.cs"
+             Link="OSC/Query/HttpHandler.cs" />
+  </ItemGroup>
+</Project>
