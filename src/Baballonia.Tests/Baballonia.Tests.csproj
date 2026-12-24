@@ -40,6 +40,7 @@
         <None Update="OverlayTests\user_cal.bin">
           <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </None>
+        <None Update="OverlayTests\eye-channel-indices.onnx" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
     <ItemGroup>

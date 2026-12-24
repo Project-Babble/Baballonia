@@ -53,6 +53,16 @@ public class EyeModelSelectionTests
     }
 
     [TestMethod]
+    public async Task TrainerOutputKeepsEachEyesGazeAndLidBeforeFiltering()
+    {
+        using var pipeline = new EyeProcessingPipeline(new EyePipelineEventBus());
+        var manager = Manager(pipeline, Mock.Of<ILocalSettingsService>());
+        // A Constant node returns 0..11 with the trainer's blendshape_names metadata.
+        await manager.SelectModelAsync(Path.Combine(AppContext.BaseDirectory, "OverlayTests", "eye-channel-indices.onnx"));
+        CollectionAssert.AreEqual(new float[] { 0, 1, 2, 6, 7, 8 }, pipeline.InferenceService!.Run());
+    }
+
+    [TestMethod]
     public async Task IncompatibleSavedModelRecoversWithBundledEyes()
     {
         using var pipeline = new EyeProcessingPipeline(new EyePipelineEventBus());
