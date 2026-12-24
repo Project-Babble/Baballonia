@@ -7,6 +7,7 @@ using System;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
 
 namespace Baballonia.Services;
 
@@ -23,6 +24,8 @@ public class LocalSettingsService : ILocalSettingsService
     private readonly string _localSettingsFile;
 
     private ConcurrentDictionary<string, JsonElement> _settings;
+    private long _revision;
+    internal long Revision => Volatile.Read(ref _revision);
     private readonly DebounceFunction _debouncedSave;
     private readonly object _saveLock = new();
 
@@ -226,6 +229,7 @@ public class LocalSettingsService : ILocalSettingsService
             return;
 
         _settings[key] = element;
+        Interlocked.Increment(ref _revision);
         _debouncedSave.Call();
     }
 

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
@@ -12,6 +13,7 @@ using VRCFaceTracking.Core.Contracts.Services;
 using VRCFaceTracking.Core.mDNS;
 using VRCFaceTracking.Core.Models;
 using VRCFaceTracking.Core.Models.ParameterDefinition;
+using VRCFaceTracking.Core.OSC;
 using VRCFaceTracking.Core.OSC.Query.mDNS;
 using VRCFaceTracking.Core.Params.Data;
 using VRCFaceTracking.Core.Params.Expressions;
@@ -38,7 +40,7 @@ public sealed partial class NativeVrcftService(
     private static MulticastDnsService? _multicastDnsService;
 
     // Baballonia expression name -> Unified Expressions shapes. Mirrors the VRCFaceTracking.Baballonia module.
-    private static readonly Dictionary<string, UnifiedExpressions[]> FaceShapes = new()
+    private static readonly FrozenDictionary<string, UnifiedExpressions[]> FaceShapes = new Dictionary<string, UnifiedExpressions[]>
     {
         { "CheekPuffLeft", [UnifiedExpressions.CheekPuffLeft] },
         { "CheekPuffRight", [UnifiedExpressions.CheekPuffRight] },
@@ -85,7 +87,7 @@ public sealed partial class NativeVrcftService(
         { "TongueFlat", [UnifiedExpressions.TongueFlat] },
         { "TongueTwistLeft", [UnifiedExpressions.TongueTwistLeft] },
         { "TongueTwistRight", [UnifiedExpressions.TongueTwistRight] },
-    };
+    }.ToFrozenDictionary(StringComparer.Ordinal);
 
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
@@ -136,6 +138,10 @@ public sealed partial class NativeVrcftService(
             _oscQueryService = _provider.GetRequiredService<OscQueryService>();
             _oscQueryService.PropertyChanged += OnOscQueryPropertyChanged;
             await _oscQueryService.InitializeAsync();
+
+            // InitializeAsync installs Core's synchronous handler. It reads the message
+            // immediately, handing only the avatar ID string to async avatar loading.
+            _recvService.OnMessageReceived = DisposeAfterDispatch(_recvService.OnMessageReceived);
 
             _externalVrcftTimer = new Timer(_ => CheckForExternalVrcft(), null, TimeSpan.Zero, TimeSpan.FromSeconds(5));
 
@@ -200,18 +206,26 @@ public sealed partial class NativeVrcftService(
         }
     }
 
-    public async Task FlushAsync(CancellationToken ct)
+    public Task FlushAsync(CancellationToken ct)
     {
         var sender = _parameterSender;
         if (sender == null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         // Runs every relevant avatar parameter against the latest data, which enqueues the changed ones
         UnifiedTracking.UpdateDataSync();
-        await sender.FlushAsync(ct);
+        return sender.FlushAsync(ct);
     }
+
+    // The pinned receiver leaves parsed OSC messages for finalization. Release their
+    // native buffers on the receive thread even for ignored addresses or handler errors.
+    internal static Action<OscMessage> DisposeAfterDispatch(Action<OscMessage> handler) => message =>
+    {
+        using (message)
+            handler(message);
+    };
 
     private ServiceProvider BuildServices(MulticastDnsService multicastDnsService)
     {
@@ -302,7 +316,9 @@ public sealed partial class NativeVrcftService(
             return;
         }
 
-        if (e.PropertyName is not (nameof(OscQueryService.AvatarInfo) or nameof(OscQueryService.AvatarParameters)))
+        // Core publishes the new AvatarInfo first, then its parameter list. Waiting
+        // for the list avoids sorting and displaying the previous avatar's names.
+        if (e.PropertyName != nameof(OscQueryService.AvatarParameters))
         {
             return;
         }

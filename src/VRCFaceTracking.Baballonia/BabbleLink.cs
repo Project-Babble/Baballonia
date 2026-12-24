@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
@@ -39,6 +38,7 @@ public sealed class BabbleLink
     private readonly int _port;
     private readonly string _mid = Guid.NewGuid().ToString("N")[..16];
     private readonly Socket _socket;
+    private readonly OscPacket _reader = new();
     private readonly Thread _thread;
     private volatile bool _running = true;
 
@@ -104,11 +104,11 @@ public sealed class BabbleLink
     private void Loop()
     {
         var buffer = new byte[2048];
+        EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
         while (_running)
         {
             try
             {
-                EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
                 int length;
                 try
                 {
@@ -142,7 +142,7 @@ public sealed class BabbleLink
         JsonObject? m;
         try
         {
-            m = JsonNode.Parse(Encoding.UTF8.GetString(data)) as JsonObject;
+            m = JsonNode.Parse(data) as JsonObject;
         }
         catch (JsonException)
         {
@@ -190,7 +190,7 @@ public sealed class BabbleLink
             _logger.LogInformation($"BFR Link: receiving tracking data from \"{name}\" ({from.Address})");
         var handler = ValueReceived;
         if (handler != null)
-            OscPacket.ForEachFloat(data, handler);
+            _reader.ForEachFloat(data, handler);
     }
 
     private void OnBeacon(string sid, string name, string version, IPEndPoint from)
@@ -345,7 +345,7 @@ public sealed class BabbleLink
     {
         try
         {
-            _socket.SendTo(Encoding.UTF8.GetBytes(message.ToJsonString()), to);
+            _socket.SendTo(JsonSerializer.SerializeToUtf8Bytes(message), to);
         }
         catch (Exception e) when (e is SocketException or ObjectDisposedException)
         {

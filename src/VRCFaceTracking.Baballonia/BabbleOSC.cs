@@ -69,6 +69,7 @@ public class BabbleOsc
     private void ListenLoop()
     {
         byte[] buffer = new byte[4096];
+        var reader = new OscPacket();
         EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
         Action<string, float> apply = (address, value) => Apply(address, value, fromLink: false);
         while (_loop)
@@ -81,14 +82,13 @@ public class BabbleOsc
                     continue;
 
                 var packet = buffer.AsSpan(0, len);
-                if (OscPacket.TryReadTwoBools(packet, out var address, out var eye, out var face))
+                // Even with a network-visible data socket, only the local app controls claims.
+                if (local && OscPacket.TryReadTwoBools(packet, InitAddress, out var eye, out var face))
                 {
-                    // Even with an explicitly network-visible data socket, only the local app controls claims.
-                    if (local && address == InitAddress)
-                        InitRequested?.Invoke(eye, face);
+                    InitRequested?.Invoke(eye, face);
                     continue;
                 }
-                OscPacket.ForEachFloat(packet, apply);
+                reader.ForEachFloat(packet, apply);
             }
             catch (ObjectDisposedException) when (!_loop) { break; }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut) { }
@@ -367,7 +367,7 @@ public class BabbleOsc
             // Remember only recognized controls. The two eye address casings name the same control.
             if (fromLink)
                 _linkAddresses.Add(address);
-            else
+            else if (_linkAddresses.Count != 0)
                 _linkAddresses.Remove(address);
         }
     }

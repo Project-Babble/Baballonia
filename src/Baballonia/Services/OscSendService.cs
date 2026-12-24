@@ -133,7 +133,14 @@ public abstract class OscSendService : IDisposable
         }
     }
 
-    public async Task Send(OscMessage[] messages, CancellationToken ct)
+    public Task Send(OscMessage[] messages, CancellationToken ct) =>
+        SendBatch<OscMessage>(messages, static message => message.ToByteArray(), ct);
+
+    // Callers own the encoded packets and may reuse their storage once the batch completes.
+    internal Task SendPackets(ArraySegment<byte[]> packets, CancellationToken ct) =>
+        SendBatch(packets, static packet => packet, ct);
+
+    private async Task SendBatch<T>(ArraySegment<T> messages, Func<T, byte[]> encode, CancellationToken ct)
     {
         Socket? socket;
         lock (_socketLock)
@@ -146,7 +153,7 @@ public abstract class OscSendService : IDisposable
         {
             foreach (var message in messages)
             {
-                await socket.SendAsync(message.ToByteArray(), SocketFlags.None, ct);
+                await socket.SendAsync(encode(message), SocketFlags.None, ct);
                 sent++;
             }
         }

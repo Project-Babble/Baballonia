@@ -5,6 +5,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OscCore;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -25,8 +26,10 @@ public class ParameterSenderService : BackgroundService
     private readonly ProcessingLoopService _processingLoop;
     private readonly LatestExpressions _pending = new();
     private string? _prefix;
-    private KeyValuePair<string, string>[] _eyes = [];
-    private KeyValuePair<string, string>[] _face = [];
+    private (string Name, byte[] Packet)[] _eyes = [];
+    private (string Name, byte[] Packet)[] _face = [];
+    private byte[][] _messages = [];
+    private readonly byte[][] _nativeEyes = TrackingOscPackets.CreateNativeEyes();
     private bool _sendVrchatEyes;
     private VrcFaceTrackingPayload? _facePayload;
     private bool _useDfr;
@@ -161,14 +164,20 @@ public class ParameterSenderService : BackgroundService
         }
     }
 
+    private long? _appliedRevision;
+
     private async Task RefreshOutputsAsync()
     {
+        // Read the revision before reading settings so a concurrent edit always
+        // triggers another refresh. Other settings implementations may not track it.
+        var revision = (_localSettingsService as LocalSettingsService)?.Revision;
+        if (revision.HasValue && _appliedRevision == revision) return;
         var prefix = _localSettingsService.ReadSetting<string>("AppSettings_OSCPrefix") ?? "";
         if (_prefix != prefix)
         {
-            // Preserve model order and avoid walking a dictionary or concatenating a prefix per channel per frame.
-            _eyes = EyeExpressionMap.Select(p => KeyValuePair.Create(p.Key, prefix + p.Value)).ToArray();
-            _face = FaceExpressionMap.Select(p => KeyValuePair.Create(p.Key, prefix + p.Value)).ToArray();
+            _eyes = TrackingOscPackets.CreateChannels(EyeExpressionMap, prefix);
+            _face = TrackingOscPackets.CreateChannels(FaceExpressionMap, prefix);
+            _messages = new byte[_eyes.Length + _face.Length][];
             _prefix = prefix;
         }
 
@@ -189,6 +198,7 @@ public class ParameterSenderService : BackgroundService
         }
 
         var bundled = mode == OutputMode.BundledVrcft && _nativeVrcftService.IsSupported;
+        _appliedRevision = revision;
         if (_bundledRequested == bundled)
             return;
 
@@ -219,16 +229,17 @@ public class ParameterSenderService : BackgroundService
         var face = sample.FaceExpression;
         var eyeCount = Math.Min(eyes?.Length ?? 0, _eyes.Length);
         var faceCount = Math.Min(face?.Length ?? 0, _face.Length);
-        var messages = new OscMessage[eyeCount + faceCount];
 
-        // Only this consumer touches the output payloads. The inference workers never wait on a socket.
+        // This single consumer awaits every send before updating any packet for the next sample.
+        // Only the populated prefix of _messages is sent, including for partial or single-camera samples.
         float leftLid = 0, rightLid = 0;
         for (var i = 0; i < eyeCount; i++)
         {
-            var (name, address) = _eyes[i];
+            var (name, packet) = _eyes[i];
             var settings = _calibrationService.GetExpressionSettings(name);
             var value = eyes![i].Remap(settings.Lower, settings.Upper, settings.Min, settings.Max);
-            messages[i] = new OscMessage(address, value);
+            TrackingOscPackets.SetValue(packet, value);
+            _messages[i] = packet;
             if (_bundledActive)
                 _nativeVrcftService.SetExpression(name, value);
             if (i == 2) leftLid = value;
@@ -237,30 +248,25 @@ public class ParameterSenderService : BackgroundService
 
         if (eyes is { Length: >= 6 } && (_useDfr || _sendVrchatEyes))
         {
-            // Keep the existing native eye axis convention. Dispatch latency-sensitive eye
-            // packets before the larger batch of individual face messages.
-            const float angle = 45f;
-            OscMessage[] eyeMessages =
-            [
-                new("/tracking/eye/EyesClosedAmount", 1f - Math.Clamp((leftLid + rightLid) / 2f, 0f, 1f)),
-                new("/tracking/eye/LeftRightPitchYaw", -eyes[1] * angle, eyes[3] * angle, -eyes[4] * angle, eyes[0] * angle)
-            ];
+            // Dispatch latency-sensitive eye packets before the larger batch of face messages.
+            TrackingOscPackets.SetNativeEyes(_nativeEyes, eyes, leftLid, rightLid);
             if (_useDfr)
-                await _dfrSendService.Send(eyeMessages, ct);
+                await _dfrSendService.SendPackets(_nativeEyes, ct);
             if (_sendVrchatEyes)
             {
                 _facePayload?.SetEyes(eyes[0], eyes[1], leftLid, eyes[3], eyes[4], rightLid);
-                await _vrchatSendService.Send(eyeMessages, ct);
+                await _vrchatSendService.SendPackets(_nativeEyes, ct);
             }
         }
 
         for (var i = 0; i < faceCount; i++)
         {
-            var (name, address) = _face[i];
+            var (name, packet) = _face[i];
             var settings = _calibrationService.GetExpressionSettings(name);
             var value = Math.Clamp(face![i].Remap(settings.Lower, settings.Upper, settings.Min, settings.Max),
                 settings.Min, settings.Max);
-            messages[eyeCount + i] = new OscMessage(address, value);
+            TrackingOscPackets.SetValue(packet, value);
+            _messages[eyeCount + i] = packet;
             if (_bundledActive)
                 _nativeVrcftService.SetExpression(name, value);
             _facePayload?.SetFace(name, value);
@@ -270,9 +276,37 @@ public class ParameterSenderService : BackgroundService
             await _vrchatSendService.Send(_facePayload.ToMessage(), ct);
 
         // External OSC remains available in all output modes.
-        await _vrcftModuleSendService.Send(messages, ct);
+        await _vrcftModuleSendService.SendPackets(new(_messages, 0, eyeCount + faceCount), ct);
         if (_bundledActive)
             await _nativeVrcftService.FlushAsync(ct);
+    }
+}
+
+// OscCore builds the address, padding and type tags once. Only the trailing big-endian float
+// arguments change, avoiding per-frame boxing, address encoding and byte array allocations.
+internal static class TrackingOscPackets
+{
+    public static (string Name, byte[] Packet)[] CreateChannels(Dictionary<string, string> map, string prefix) =>
+        map.Select(p => (p.Key, new OscMessage(prefix + p.Value, 0f).ToByteArray())).ToArray();
+
+    public static void SetValue(byte[] packet, float value) =>
+        BinaryPrimitives.WriteSingleBigEndian(packet.AsSpan(^4), value);
+
+    public static byte[][] CreateNativeEyes() =>
+    [
+        new OscMessage("/tracking/eye/EyesClosedAmount", 0f).ToByteArray(),
+        new OscMessage("/tracking/eye/LeftRightPitchYaw", 0f, 0f, 0f, 0f).ToByteArray()
+    ];
+
+    public static void SetNativeEyes(byte[][] packets, float[] eyes, float leftLid, float rightLid)
+    {
+        SetValue(packets[0], 1f - Math.Clamp((leftLid + rightLid) / 2f, 0f, 1f));
+        const float angle = 45f;
+        var axes = packets[1].AsSpan(^16);
+        BinaryPrimitives.WriteSingleBigEndian(axes, -eyes[1] * angle);
+        BinaryPrimitives.WriteSingleBigEndian(axes[4..], eyes[3] * angle);
+        BinaryPrimitives.WriteSingleBigEndian(axes[8..], -eyes[4] * angle);
+        BinaryPrimitives.WriteSingleBigEndian(axes[12..], eyes[0] * angle);
     }
 }
 

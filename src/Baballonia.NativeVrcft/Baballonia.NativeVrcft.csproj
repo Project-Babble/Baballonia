@@ -14,6 +14,7 @@
     </ItemGroup>
 
     <ItemGroup>
+        <InternalsVisibleTo Include="Baballonia.Tests" />
         <ProjectReference Include="..\Baballonia\Baballonia.csproj" />
         <ProjectReference Include="..\VRCFaceTracking\VRCFaceTracking.Core\VRCFaceTracking.Core.csproj" />
     </ItemGroup>
