@@ -27,12 +27,10 @@ public partial class HomePageView : ViewBase
     private Rect? _faceViewport, _leftViewport, _rightViewport;
 
     private readonly IDeviceEnumerator _deviceEnumerator;
-    private readonly ILocalSettingsService _localSettings;
 
-    public HomePageView(IDeviceEnumerator deviceEnumerator, ILocalSettingsService localSettings)
+    public HomePageView(IDeviceEnumerator deviceEnumerator)
     {
         _deviceEnumerator = deviceEnumerator;
-        _localSettings = localSettings;
         InitializeComponent();
 
         FaceViewBox.EffectiveViewportChanged += (_, e) =>
@@ -333,12 +331,11 @@ public partial class HomePageView : ViewBase
         var modelPath = file[0].TryGetLocalPath();
         if (modelPath is null) return;
 
-        _localSettings.SaveSetting("EyeHome_EyeModel", modelPath);
-
-        await vm.ReloadEyeInference();
-
-        LoadEyeModelText.Text = file[0].Name;
-        LoadEyeModelText.Foreground = new SolidColorBrush(Colors.Green);
+        var loaded = await vm.ReloadEyeInference(modelPath);
+        LoadEyeModelText.Text = loaded
+            ? file[0].Name
+            : $"{Baballonia.Assets.Resources.Settings_LogLevel_Error} — {file[0].Name}";
+        LoadEyeModelText.Foreground = new SolidColorBrush(loaded ? Colors.Green : Colors.Red);
         await Task.Delay(3000);
         LoadEyeModelText.Text = Baballonia.Assets.Resources.Home_Eye_Load_Model;
         LoadEyeModelText.Foreground = new SolidColorBrush(vm.GetBaseHighColor());

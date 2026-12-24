@@ -16,6 +16,7 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
     private readonly object _lock = new();
 
     private Process? _trainerProcess;
+    private Task _completion = Task.CompletedTask;
     public event Action<TrainerProgressReportPacket>? OnProgress;
 
     [GeneratedRegex(@"Batch\s+(\d+)/(\d+),\s+Loss:\s+([0-9.]+)")]
@@ -50,38 +51,41 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
         return new TrainerProgressReportPacket("Epoch", currentEpoch, totalEpochs, loss);
     }
 
-    [GeneratedRegex(@"\s*Training\s+completed\s+successfully!\s*")]
-    private static partial Regex ParseTrainingCompleteRegex();
-    bool ParseTrainingComplete(string line)
+    private async Task ObserveAsync(Process process, CancellationToken ct)
     {
-        var match = ParseTrainingCompleteRegex().Match(line);
-
-        logger.LogDebug(line);
-
-        return match.Success;
-    }
-
-    void NewLineEventHandler(object sender, DataReceivedEventArgs dataReceivedEventArgs)
-    {
-        logger.LogDebug(dataReceivedEventArgs.Data);
-        if (dataReceivedEventArgs.Data == null)
-            return;
-
-        var progress = ParseBatch(dataReceivedEventArgs.Data);
-        if (progress == null)
-            progress = ParseEpoch(dataReceivedEventArgs.Data);
-
-        if (progress != null)
+        try
         {
-            OnProgress?.Invoke(progress);
+            // Tie cancellation to this launch, even if the caller waits later.
+            await using var registration = ct.Register(() => Stop(process));
+            // A disconnected overlay can throw while receiving progress. Keep that
+            // exception on the calibration task, off Process.OutputDataReceived.
+            while (await process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
+            {
+                var progress = ParseBatch(line) ?? ParseEpoch(line);
+                if (progress != null)
+                    OnProgress?.Invoke(progress);
+                else
+                    logger.LogDebug("{TrainerOutput}", line);
+            }
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException($"Trainer exited with code {process.ExitCode}.");
         }
-
-        var isCompleted = ParseTrainingComplete(dataReceivedEventArgs.Data);
-        if (isCompleted)
-            return;
+        finally
+        {
+            lock (_lock)
+            {
+                _trainerProcess = null;
+                using (process)
+                {
+                    if (!process.HasExited) process.Kill(entireProcessTree: true);
+                }
+            }
+        }
     }
 
-    public void RunTraining(string usercalbinPath, string outputfilePath)
+    public void RunTraining(string usercalbinPath, string outputfilePath, CancellationToken ct = default)
     {
         if (!File.Exists(usercalbinPath))
             throw new FileNotFoundException(usercalbinPath + " not found");
@@ -92,59 +96,47 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
         if (!File.Exists(trainerPath))
             throw new FileNotFoundException(trainerPath + " not found");
 
+        Start(new ProcessStartInfo
+        {
+            FileName = trainerPath,
+            ArgumentList = { usercalbinPath, outputfilePath },
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            WorkingDirectory = basePath,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+        }, ct);
+    }
 
+    internal void Start(ProcessStartInfo startInfo, CancellationToken ct = default)
+    {
         lock (_lock)
         {
-            if (_trainerProcess != null && _trainerProcess.HasExited)
-                _trainerProcess = null;
-
+            ct.ThrowIfCancellationRequested();
             if (_trainerProcess != null)
-                throw new Exception("Training process already running");
+                throw new InvalidOperationException("Training process already running");
 
-            // Wrap both args in quotes to handle spaces in user names
-            var launchArgs = $"\"{usercalbinPath}\" \"{outputfilePath}\"";
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = trainerPath,
-                Arguments = launchArgs,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                WorkingDirectory = basePath,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
-            };
-
-            _trainerProcess = new Process
-            {
-                StartInfo = startInfo,
-                EnableRaisingEvents = true,
-            };
-            _trainerProcess.OutputDataReceived += NewLineEventHandler;
-            _trainerProcess.Exited += (sender, args) => { Interlocked.Exchange(ref _trainerProcess, null); };
-
-            _trainerProcess.Start();
-            _trainerProcess.BeginOutputReadLine();
+            // Only publish a successfully started process. A failed launch must
+            // leave the singleton usable for retry and safe to dispose.
+            _trainerProcess = Process.Start(startInfo) ?? throw new InvalidOperationException("Trainer did not start.");
+            _completion = ObserveAsync(_trainerProcess, ct);
         }
     }
 
     public Task WaitAsync()
     {
-        Process? process;
         lock (_lock)
-        {
-            process = _trainerProcess;
-        }
-
-        return process != null
-            ? process.WaitForExitAsync()
-            : Task.CompletedTask;
+            return _completion;
     }
 
-    public void Dispose()
+    private void Stop(Process? process)
     {
         lock (_lock)
         {
-            _trainerProcess?.Kill();
+            if (process != null && process == _trainerProcess && !process.HasExited)
+                process.Kill(entireProcessTree: true);
         }
     }
+
+    public void Dispose() => Stop(_trainerProcess);
 }

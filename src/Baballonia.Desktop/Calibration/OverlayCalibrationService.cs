@@ -196,8 +196,7 @@ public class OverlayTrainerService(
 
         File.Move(srcPath, destPath);
 
-        localSettingsService.SaveSetting("EyeHome_EyeModel", destPath);
-        await eyePipelineManager.LoadInferenceAsync();
+        await eyePipelineManager.SelectModelAsync(destPath);
 
         if (localSettingsService.ReadSetting<bool>(ShareDataSetting))
         {

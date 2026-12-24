@@ -54,6 +54,10 @@ public class EyePipelineManager
 
     public Task LoadInferenceAsync() => _model.ReloadAsync();
 
+    public Task SelectModelAsync(string modelPath) => _model.SelectAsync(
+        () => _inferenceFactory.Create(modelPath, isEyeModel: true),
+        () => _localSettings.SaveSetting("EyeHome_EyeModel", modelPath));
+
     internal Task ReloadIfStartedAsync() => _model.ReloadAsync(onlyIfStarted: true);
 
     public void LoadInference() => LoadInferenceAsync().GetAwaiter().GetResult();
@@ -61,29 +65,27 @@ public class EyePipelineManager
     private DefaultInferenceRunner CreateInference()
     {
         const string defaultEyeModelName = "eyeModel.onnx";
-        var eyeModelName = _localSettings.ReadSetting<string>("EyeHome_EyeModel", defaultEyeModelName);
-        var eyeModelPath = Path.Combine(AppContext.BaseDirectory, eyeModelName);
-
-        if (File.Exists(eyeModelPath)) return _inferenceFactory.Create(eyeModelPath, isEyeModel: true);
-
-        // Older versions saved the picker's URI-escaped path (e.g. "John%20Smith"). Recover those settings.
-        if (eyeModelName.Contains('%'))
+        var saved = _localSettings.ReadSetting<string>("EyeHome_EyeModel", defaultEyeModelName);
+        var bundled = Path.Combine(AppContext.BaseDirectory, defaultEyeModelName);
+        if (!string.IsNullOrEmpty(saved) && saved != defaultEyeModelName && saved != bundled)
         {
-            var unescapedPath = Path.Combine(AppContext.BaseDirectory, Uri.UnescapeDataString(eyeModelName));
-            if (File.Exists(unescapedPath))
+            try
             {
-                _logger.LogInformation("Recovered URI-escaped eye model path {}", unescapedPath);
-                _localSettings.SaveSetting("EyeHome_EyeModel", unescapedPath);
-                return _inferenceFactory.Create(unescapedPath, isEyeModel: true);
+                var path = Path.Combine(AppContext.BaseDirectory, saved);
+                // Older versions saved the picker's URI-escaped path.
+                if (!File.Exists(path) && saved.Contains('%'))
+                    path = Path.Combine(AppContext.BaseDirectory, Uri.UnescapeDataString(saved));
+                return _inferenceFactory.Create(path, isEyeModel: true);
+            }
+            catch (Exception ex)
+            {
+                // Previous releases saved the path before trying to load it. Keep
+                // the preference for removable drives and use a working session now.
+                _logger.LogWarning(ex, "Could not load saved eye model {Model}. Using bundled model", saved);
             }
         }
 
-        _logger.LogError("{} Does not exists, Loading default...", eyeModelPath);
-
-        eyeModelName = defaultEyeModelName;
-        eyeModelPath = Path.Combine(AppContext.BaseDirectory, eyeModelName);
-
-        return _inferenceFactory.Create(eyeModelPath, isEyeModel: true);
+        return _inferenceFactory.Create(bundled, isEyeModel: true);
     }
 
     public void LoadFilter()

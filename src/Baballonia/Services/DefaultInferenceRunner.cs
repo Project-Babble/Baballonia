@@ -75,6 +75,10 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             var inputInfo = session.InputMetadata.First();
             var outputInfo = session.OutputMetadata.First();
             var dimensions = inputInfo.Value.Dimensions;
+            // The eye pipeline supplies four pairs of grayscale frames. A face
+            // model can warm up successfully but cannot consume that history.
+            if (isEyeModel && dimensions is not [1 or -1, 8, > 0, > 0])
+                throw new InvalidDataException("The eye model must accept eight image channels.");
             var tensor = new DenseTensor<float>([1, dimensions[1], dimensions[2], dimensions[3]]);
             input = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance,
                 tensor.Buffer, [1, dimensions[1], dimensions[2], dimensions[3]]);
@@ -92,7 +96,15 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             // Pay first-run kernel and buffer setup costs on the model loader thread.
             // A failed warm-up must leave the current session usable during a reload.
             if (output != null)
+            {
                 session.Run(runOptions, inputNames, inputs, outputNames, outputs);
+                if (isEyeModel) ValidateEyeOutput(output);
+            }
+            else if (isEyeModel)
+            {
+                using var results = session.Run(runOptions, inputNames, inputs, outputNames);
+                ValidateEyeOutput(results[0]);
+            }
 
             Dispose();
             _session = session;
@@ -116,6 +128,12 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         }
 
         _logger.LogInformation("Initialized {ModelPath} with {Provider}", modelPath, provider);
+    }
+
+    private static void ValidateEyeOutput(OrtValue output)
+    {
+        if (output.GetTensorDataAsSpan<float>().Length != Utils.EyeRawExpressions)
+            throw new InvalidDataException("The eye model must return six expression values.");
     }
 
     /// <summary>

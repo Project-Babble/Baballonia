@@ -15,6 +15,7 @@ if [[ $isArm == *"arm"* || $isArm == "aarch64" ]]; then
 fi
 
 curl -Z -L $trainerDownloadPath -L $calibrationDownloadPath -L $espflashDownloadPath -o "src/Baballonia.Desktop/Calibration/Linux/Trainer/BabbleTrainer" -o "src/Baballonia.Desktop/Calibration/Linux/Overlay/Linux.zip" -o "src/Baballonia/Firmware/Linux/espflash.zip"
+chmod +x "src/Baballonia.Desktop/Calibration/Linux/Trainer/BabbleTrainer" || exit 1
 
 unzip "src/Baballonia.Desktop/Calibration/Linux/Overlay/Linux.zip" -d "src/Baballonia.Desktop/Calibration/Linux/Overlay"
 rm "src/Baballonia.Desktop/Calibration/Linux/Overlay/Linux.zip"

@@ -11,6 +11,7 @@ internal sealed class PipelineModelLoader(
     DefaultProcessingPipeline pipeline, Func<IInferenceRunner> create, ILogger logger)
 {
     private int _version;
+    private int _selection;
     private Task _pending = Task.CompletedTask;
 
     public Task EnsureLoadedAsync()
@@ -37,6 +38,34 @@ internal sealed class PipelineModelLoader(
             var version = ++_version;
             return _pending = Task.Run(() => Load(version));
         }
+    }
+
+    // Prepare a selection independently. A failed pick must not cancel a camera's
+    // initial load, which may still be running when the file picker closes.
+    public Task SelectAsync(Func<IInferenceRunner> prepare, Action saveSelection)
+    {
+        int selection;
+        lock (pipeline.SyncRoot)
+            selection = ++_selection;
+        return Task.Run(() =>
+        {
+            IInferenceRunner? retired = prepare();
+            try
+            {
+                lock (pipeline.SyncRoot)
+                {
+                    if (pipeline.IsDisposed || selection != _selection)
+                        throw new OperationCanceledException("Model selection was superseded.");
+                    saveSelection();
+                    _version++;
+                    (pipeline.InferenceService, retired) = (retired, pipeline.InferenceService);
+                }
+            }
+            finally
+            {
+                (retired as IDisposable)?.Dispose();
+            }
+        });
     }
 
     private void Load(int version)

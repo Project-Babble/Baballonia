@@ -688,10 +688,18 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         }
     }
 
-    [RelayCommand]
-    public async Task ReloadEyeInference()
+    public async Task<bool> ReloadEyeInference(string modelPath)
     {
-        await _eyePipelineManager.LoadInferenceAsync();
+        try
+        {
+            await _eyePipelineManager.SelectModelAsync(modelPath);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not load selected eye model {Model}", modelPath);
+            return false;
+        }
     }
 
     private bool _disposed = false;

@@ -338,8 +338,8 @@ public class TrainerCalibrationStep(ITrainerService overlayTrainer) : ICalibrati
         try
         {
             overlayTrainer.RunTraining(Path.Combine(Utils.ModelDataDirectory, "user_cal.bin"),
-                Path.Combine(Utils.ModelDataDirectory, "tuned_temporal_eye_tracking_latest.onnx"));
-            await overlayTrainer.WaitAsync().WaitAsync(ct);
+                Path.Combine(Utils.ModelDataDirectory, "tuned_temporal_eye_tracking_latest.onnx"), ct);
+            await overlayTrainer.WaitAsync();
         }
         finally
         {
