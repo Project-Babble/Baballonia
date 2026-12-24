@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: Project-Babble/BabbleCalibration
-          ref: 85310f1aeac27948467c0b9cfccccaa6b9975440
+          ref: 2b2c08431bbc29a21c6f6befb60e94c7c5adc2ec
           persist-credentials: false
       - uses: firebelley/godot-export@v7.0.0
         id: export

@@ -56,9 +56,9 @@ public sealed record FaceCaptureRoutineDefinition(
     int FreeformPrompts);
 
 /// <summary>
-/// Guided face capture routines, ported from Project-Babble/Babble-Guided-Dataset-Capture
-/// (test_model_renderer.py: MOUTH_ROUTINE, EYE_ROUTINE and ROUTINES). Pose weights come from
-/// labelled capture data there; keep them in sync when that repo changes.
+/// Guided face capture routines from Project-Babble/Babble-Guided-Dataset-Capture.
+/// Mouth IDs and weights follow assets/routines.json at 7fdbc10. The step order must
+/// match BabbleCalibration's MouthPoses for progress, image prompts and saved labels.
 /// </summary>
 public static class FaceCaptureRoutines
 {
@@ -74,90 +74,80 @@ public static class FaceCaptureRoutines
         FaceCaptureSource.FaceCamera,
         [
             Hold("jaw_open", "Open your mouth wide", new() { ["JawOpen"] = 1f }),
-            Hold("jaw_open_lips_closed", "Drop your jaw, lips together",
-                new() { ["MouthClosed"] = 1f, ["JawOpen"] = 1f }),
-            Hold("open_upper_lip_raise", "Open mouth, raise your upper lip",
-                new() { ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f, ["JawOpen"] = 1f }),
-            Hold("ajar_upper_lip_raise", "Raise your upper lip, mouth ajar",
-                new() { ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f, ["JawOpen"] = 0.4629859661233837f }),
-            Hold("ajar_both_lips_apart", "Bare your teeth, mouth ajar",
-                new()
-                {
-                    ["MouthLowerDown"] = 1f, ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f,
-                    ["JawOpen"] = 0.4629859661233837f
-                }),
-            Hold("both_lips_apart", "Bare your teeth",
-                new() { ["MouthLowerDown"] = 1f, ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f }),
-            Hold("smile_lips_apart", "Smile and bare your teeth",
-                new()
-                {
-                    ["SmileFrownLeft"] = 1f, ["SmileFrownRight"] = 1f, ["MouthLowerDown"] = 1f,
-                    ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f
-                }),
-            Hold("smile_upper_lip_raise", "Smile, raise your upper lip",
-                new()
-                {
-                    ["SmileFrownLeft"] = 1f, ["SmileFrownRight"] = 1f,
-                    ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f
-                }),
-            Hold("smile_open_upper_lip_raise", "Open smile, upper lip raised",
-                new()
-                {
-                    ["SmileFrownLeft"] = 1f, ["SmileFrownRight"] = 1f, ["MouthUpperUpLeft"] = 1f,
-                    ["MouthUpperUpRight"] = 1f, ["JawOpen"] = 0.6596732304014008f
-                }),
-            Hold("smile_open", "Big open smile",
-                new() { ["SmileFrownLeft"] = 1f, ["SmileFrownRight"] = 1f, ["JawOpen"] = 0.6596732304014008f }),
-            Hold("smile", "Smile", new() { ["SmileFrownLeft"] = 1f, ["SmileFrownRight"] = 1f }),
-            Hold("smile_right", "Smile, right side only", new() { ["SmileFrownRight"] = 1f }),
-            Hold("smile_left", "Smile, left side only", new() { ["SmileFrownLeft"] = 1f }),
-            Hold("mouth_press", "Press your lips together", new() { ["MouthPress"] = 1f }),
-            Hold("lip_pucker", "Pucker your lips", new() { ["LipPucker"] = 1f }),
-            Hold("lip_funnel", "Funnel your lips", new() { ["LipFunnel"] = 1f }),
-            Hold("lip_funnel_open", "Funnel your lips, mouth open",
-                new() { ["LipFunnel"] = 1f, ["JawOpen"] = 0.6389069655845905f }),
-            Hold("lip_suck_open", "Suck your lips in, mouth open",
-                new() { ["LipSuckLower"] = 1f, ["LipSuckUpper"] = 1f, ["JawOpen"] = 0.6389069655845905f }),
-            Hold("lip_suck", "Suck your lips inward", new() { ["LipSuckLower"] = 1f, ["LipSuckUpper"] = 1f }),
-            Hold("smile_pucker", "Smile while puckering",
-                new() { ["SmileFrownLeft"] = 1f, ["SmileFrownRight"] = 1f, ["LipPucker"] = 1f }),
-            Hold("frown_stretch_lips_apart", "Frown, stretch lips, bare teeth",
-                new()
-                {
-                    ["MouthStretchRight"] = 0.5884875067349138f, ["MouthStretchLeft"] = 0.605639437971444f,
-                    ["SmileFrownLeft"] = -0.4215550915948276f, ["SmileFrownRight"] = -0.4822596056707974f,
-                    ["MouthLowerDown"] = 1f, ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f
-                }),
-            Hold("frown_stretch_open", "Frown, stretch lips, mouth open",
-                new()
-                {
-                    ["MouthStretchRight"] = 0.5884875067349138f, ["MouthStretchLeft"] = 0.605639437971444f,
-                    ["SmileFrownLeft"] = -0.4215550915948276f, ["SmileFrownRight"] = -0.4822596056707974f,
-                    ["MouthLowerDown"] = 1f, ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f,
-                    ["JawOpen"] = 0.6281382593615301f
-                }),
-            Hold("jaw_open_half", "Open your mouth halfway", new() { ["JawOpen"] = 0.5146505421605603f }),
-            Hold("pucker_funnel", "Pucker and funnel together",
-                new() { ["LipPucker"] = 0.7720553694100216f, ["LipFunnel"] = 0.45659600619612073f }),
+            Hold("mouth_close", "Drop your jaw, keep your lips together",
+                new() { ["JawOpen"] = 1f, ["MouthClosed"] = 1f }),
+            Hold("jaw_forward", "Push your jaw forward, lips together", new() { ["JawForward"] = 1f }),
+            Hold("jaw_left", "Slide your jaw to the left, lips together", new() { ["JawLeft"] = 1f }),
+            Hold("jaw_right", "Slide your jaw to the right, lips together", new() { ["JawRight"] = 1f }),
+            Hold("mouth_left", "Shift your lips to the left (jaw still)", new() { ["MouthLeft"] = 1f }),
+            Hold("mouth_right", "Shift your lips to the right (jaw still)", new() { ["MouthRight"] = 1f }),
+            Hold("funnel", "Funnel your lips into an open 'O'", new() { ["JawOpen"] = 0.4f, ["LipFunnel"] = 1f }),
+            Hold("pucker", "Pucker your lips (kiss), lips together", new() { ["LipPucker"] = 1f }),
+            Hold("lip_roll", "Roll both lips inward over your teeth",
+                new() { ["LipSuckUpper"] = 1f, ["LipSuckLower"] = 1f }),
+            Hold("mouth_press", "Press your lips firmly together",
+                new() { ["MouthPressLeft"] = 1f, ["MouthPressRight"] = 1f }),
+            Hold("smile", "Smile with your lips closed", new() { ["MouthSmileLeft"] = 1f, ["MouthSmileRight"] = 1f }),
+            Hold("smile_teeth", "Smile and show your teeth", new()
+            {
+                ["MouthSmileLeft"] = 1f, ["MouthSmileRight"] = 1f,
+                ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f,
+                ["MouthLowerDownLeft"] = 1f, ["MouthLowerDownRight"] = 1f,
+            }),
+            Hold("smile_left", "Smile, left side only", new() { ["MouthSmileLeft"] = 1f }),
+            Hold("smile_right", "Smile, right side only", new() { ["MouthSmileRight"] = 1f }),
+            Hold("frown", "Pull both mouth corners down (frown)",
+                new() { ["MouthFrownLeft"] = 1f, ["MouthFrownRight"] = 1f }),
+            Hold("dimple", "Pull your mouth corners back tight, tightening the lip corners",
+                new() { ["MouthDimpleLeft"] = 1f, ["MouthDimpleRight"] = 1f }),
+            Hold("mouth_stretch", "Stretch your lips wide (grimace)",
+                new() { ["MouthStretchLeft"] = 1f, ["MouthStretchRight"] = 1f }),
+            Hold("upper_lip_raise", "Raise your upper lip, show upper teeth",
+                new() { ["MouthUpperUpLeft"] = 1f, ["MouthUpperUpRight"] = 1f }),
+            Hold("upper_lip_raise_left", "Raise your left upper lip only (Elvis sneer)",
+                new() { ["MouthUpperUpLeft"] = 1f }),
+            Hold("upper_lip_raise_right", "Raise your right upper lip only (Elvis sneer)",
+                new() { ["MouthUpperUpRight"] = 1f }),
+            Hold("lower_lip_down", "Pull your lower lip down, show lower teeth",
+                new() { ["MouthLowerDownLeft"] = 1f, ["MouthLowerDownRight"] = 1f }),
+            Hold("shrug", "Push your chin up, pout your lips",
+                new() { ["MouthRaiserUpper"] = 1f, ["MouthShrugLower"] = 1f }),
+            Hold("nose_sneer", "Wrinkle your nose / sneer", new() { ["NoseSneerLeft"] = 1f, ["NoseSneerRight"] = 1f }),
             Hold("cheek_puff", "Puff out both cheeks", new() { ["CheekPuffLeft"] = 1f, ["CheekPuffRight"] = 1f }),
-            Hold("cheek_puff_right", "Puff out your right cheek", new() { ["CheekPuffRight"] = 1f }),
-            Hold("cheek_puff_left", "Puff out your left cheek", new() { ["CheekPuffLeft"] = 1f }),
-            Hold("nostril_flare", "Flare your nostrils",
-                new() { ["NostrilDilatorLeft"] = 1f, ["NostrilDilatorRight"] = 1f }),
-            Hold("mouth_right", "Shift your mouth to the right", new() { ["MouthRight"] = 1f }),
-            Hold("mouth_left", "Shift your mouth to the left", new() { ["MouthLeft"] = 1f }),
-            Hold("tongue_out", "Stick out your tongue", new() { ["TongueOut"] = 1f, ["JawOpen"] = 0.45f }),
+            Hold("cheek_puff_left", "Puff out your left cheek only", new() { ["CheekPuffLeft"] = 1f }),
+            Hold("cheek_puff_right", "Puff out your right cheek only", new() { ["CheekPuffRight"] = 1f }),
+            Hold("cheek_suck", "Suck both cheeks in (fish face)",
+                new() { ["CheekSuckLeft"] = 1f, ["CheekSuckRight"] = 1f }),
+            Hold("tongue_out", "Stick out your tongue", new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f }),
             Hold("tongue_up", "Tongue out, point it up",
-                new() { ["TongueOut"] = 1f, ["TongueUp"] = 1f, ["JawOpen"] = 0.45f }),
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f, ["TongueUp"] = 1f }),
             Hold("tongue_down", "Tongue out, point it down",
-                new() { ["TongueOut"] = 1f, ["TongueDown"] = 1f, ["JawOpen"] = 0.45f }),
-            Hold("tongue_right", "Tongue out, point it right",
-                new() { ["TongueOut"] = 1f, ["TongueRight"] = 1f, ["JawOpen"] = 0.45f }),
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f, ["TongueDown"] = 1f }),
             Hold("tongue_left", "Tongue out, point it left",
-                new() { ["TongueOut"] = 1f, ["TongueLeft"] = 1f, ["JawOpen"] = 0.45f }),
-            Hold("chin_raise", "Push your chin up, pout your lower lip", new() { ["MouthShrugLower"] = 1f }),
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f, ["TongueLeft"] = 1f }),
+            Hold("tongue_right", "Tongue out, point it right",
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f, ["TongueRight"] = 1f }),
+            // The five tongue variants share the basic tongue-out pose. Their log IDs distinguish them.
+            Hold("tongue_roll", "Tongue out, roll the sides up (do your best)",
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f }),
+            Hold("tongue_flat", "Tongue out, wide and flat (do your best)",
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f }),
+            Hold("tongue_squish", "Tongue out, narrow/squished (do your best)",
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f }),
+            Hold("tongue_twist_left", "Tongue out, twist it left (do your best)",
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f }),
+            Hold("tongue_twist_right", "Tongue out, twist it right (do your best)",
+                new() { ["JawOpen"] = 0.45f, ["TongueOut"] = 1f }),
+            Hold("smile_jaw_open", "Smile wide and hold your jaw open together",
+                new() { ["MouthSmileLeft"] = 1f, ["MouthSmileRight"] = 1f, ["JawOpen"] = 1f }),
+            Hold("pucker_jaw_open", "Pucker (kiss) with your jaw dropped open",
+                new() { ["LipPucker"] = 1f, ["JawOpen"] = 1f }),
+            Hold("frown_jaw_open", "Frown corners down with your jaw open",
+                new() { ["MouthFrownLeft"] = 1f, ["MouthFrownRight"] = 1f, ["JawOpen"] = 1f }),
+            Hold("smile_tongue_out", "Smile and stick your tongue out",
+                new() { ["MouthSmileLeft"] = 1f, ["MouthSmileRight"] = 1f, ["TongueOut"] = 1f, ["JawOpen"] = 0.45f }),
         ],
-        // The Python tool waits for a Ready press and then 2 s. There is no input here, so prep includes reading time
+        // Allow reading time because the overlay advances without a Ready button.
         PrepSeconds: 4,
         HoldSeconds: 3,
         AlternateSeconds: 10,

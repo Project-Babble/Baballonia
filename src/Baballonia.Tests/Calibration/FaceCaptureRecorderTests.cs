@@ -16,6 +16,83 @@ namespace Baballonia.Tests.Calibration;
 public class FaceCaptureRecorderTests
 {
     [TestMethod]
+    public void MouthStepsFollowTheOverlayAndKeepLeftAndRightLabelsSeparate()
+    {
+        var steps = FaceCaptureRoutines.Mouth.Steps;
+        string[] expected =
+        [
+            "jaw_open", "mouth_close", "jaw_forward", "jaw_left", "jaw_right", "mouth_left", "mouth_right",
+            "funnel", "pucker", "lip_roll", "mouth_press", "smile", "smile_teeth", "smile_left", "smile_right",
+            "frown", "dimple", "mouth_stretch", "upper_lip_raise", "upper_lip_raise_left", "upper_lip_raise_right",
+            "lower_lip_down", "shrug", "nose_sneer", "cheek_puff", "cheek_puff_left", "cheek_puff_right",
+            "cheek_suck", "tongue_out", "tongue_up", "tongue_down", "tongue_left", "tongue_right",
+            "tongue_roll", "tongue_flat", "tongue_squish", "tongue_twist_left", "tongue_twist_right",
+            "smile_jaw_open", "pucker_jaw_open", "frown_jaw_open", "smile_tongue_out"
+        ];
+        CollectionAssert.AreEqual(expected, steps.Select(step => step.Log).ToArray());
+        Assert.IsTrue(steps.All(step => step.Mode == FaceCaptureStepMode.Hold));
+        foreach (var side in new[] { "Left", "Right" })
+        {
+            var single = steps.Single(s => s.Log == "cheek_puff_" + side.ToLowerInvariant());
+            Assert.AreEqual(1, single.Pose.Count);
+            Assert.AreEqual(1f, single.Pose["CheekPuff" + side]);
+            Assert.AreEqual(1f, steps.Single(s => s.Log == "cheek_puff").Pose["CheekPuff" + side]);
+            Assert.AreEqual(1f, steps.Single(s => s.Log == "cheek_suck").Pose["CheekSuck" + side]);
+        }
+    }
+
+    [TestMethod]
+    public async Task MouthCaptureKeepsPromptManifestAndFrameNumbersAligned()
+    {
+        var path = Path.GetTempFileName();
+        var manifest = path + ".json";
+        try
+        {
+            var faces = new FacePipelineEventBus();
+            var routine = FaceCaptureRoutines.Mouth;
+            var recorder = new FaceCaptureRecorder(routine.Source, path, faces, new EyePipelineEventBus());
+            var session = new FaceCaptureSession(routine, recorder, "completed");
+            using var image = new Mat(16, 16, MatType.CV_8UC1, Scalar.All(60));
+            using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await session.RunSequenceAsync(async (name, _) =>
+            {
+                if (name == "facetutorial_mouth" || name.EndsWith("_prep", StringComparison.Ordinal)) return;
+                var index = recorder.FrameCount;
+                if (index < routine.Steps.Count * 2)
+                    Assert.AreEqual(index % 2 == 0 ? "face_" + routine.Steps[index / 2].Log : "face_relax", name);
+
+                // The accelerated sequence can fill the encoder queue. Supply one accepted pair per prompt.
+                while (recorder.FrameCount == index)
+                {
+                    faces.Publish(new FacePipelineEvents.NewFrameEvent(image));
+                    faces.Publish(new FacePipelineEvents.NewTransformedFrameEvent(image));
+                    if (recorder.FrameCount == index) await Task.Delay(1, timeout.Token);
+                }
+            });
+            session.WriteManifest(manifest);
+
+            var frames = CaptureBin.IO.CaptureBin.ReadAll(path);
+            using var json = JsonDocument.Parse(File.ReadAllText(manifest));
+            var steps = json.RootElement.GetProperty("steps");
+            Assert.AreEqual(routine.Steps.Count, steps.GetArrayLength());
+            Assert.AreEqual(2 * routine.Steps.Count + routine.FreeformPrompts, frames.Count);
+            for (var i = 0; i < routine.Steps.Count; i++)
+            {
+                Assert.AreEqual(routine.Steps[i].Log, steps[i].GetProperty("log").GetString());
+                Assert.AreEqual(i + 1, steps[i].GetProperty("number").GetInt32());
+                Assert.AreEqual((uint)i + 1, frames[2 * i].Header.RoutineState & FaceCaptureFlags.StepMask);
+                Assert.AreEqual((uint)i + 1, frames[2 * i + 1].Header.RoutineState & FaceCaptureFlags.StepMask);
+            }
+            Assert.AreEqual(0u, frames[2 * routine.Steps.Count].Header.RoutineState & FaceCaptureFlags.StepMask);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(manifest);
+        }
+    }
+
+    [TestMethod]
     public async Task EyePreflightRequiresARecordableTransformedPair()
     {
         var eyes = new EyePipelineEventBus();
@@ -33,7 +110,7 @@ public class FaceCaptureRecorderTests
     }
 
     [TestMethod]
-    [DataRow(false, "face_jaw_open_lips_closed_prep", "jaw_open_lips_closed")]
+    [DataRow(false, "face_mouth_close_prep", "mouth_close")]
     [DataRow(true, "face_eye_closed_alt_prep", "eye_closed_alt")]
     [DataRow(false, "face_freeform_mouth_2", "face_freeform_mouth_2")]
     public async Task CameraLossAfterFirstPoseStopsAndReleasesTheCapture(bool eye, string disconnect, string failedStep)

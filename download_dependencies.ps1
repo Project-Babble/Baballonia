@@ -10,7 +10,7 @@ if ($env:BABBLE_OVERLAY_DIR) {
 } else {
     $downloaded = $false
     if (Get-Command gh -ErrorAction SilentlyContinue) {
-        gh run download 51183566893 --repo Project-Babble/BabbleCalibration --name Windows --dir $overlay
+        gh run download 51538761497 --repo Project-Babble/BabbleCalibration --name Windows --dir $overlay
         $downloaded = $LASTEXITCODE -eq 0
     }
     if (!$downloaded) {

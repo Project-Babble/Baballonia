@@ -16,7 +16,7 @@ mkdir -p "$overlay" "$trainer" "$firmware"
 
 if [[ -n "${BABBLE_OVERLAY_DIR:-}" ]]; then
   cp -R "$BABBLE_OVERLAY_DIR/." "$overlay/"
-elif command -v gh >/dev/null && gh run download 51183566893 --repo Project-Babble/BabbleCalibration --name "$overlayName" --dir "$overlay"; then
+elif command -v gh >/dev/null && gh run download 51538761497 --repo Project-Babble/BabbleCalibration --name "$overlayName" --dir "$overlay"; then
   echo "Using the guided face capture overlay"
 else
   echo "Using the release overlay. Guided face capture requires a newer overlay than 1.0.8." >&2
