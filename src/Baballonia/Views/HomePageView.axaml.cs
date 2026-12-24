@@ -269,7 +269,11 @@ public partial class HomePageView : ViewBase
         if (file.Count == 0) return;
         if (DataContext is not HomePageViewModel vm) return;
 
-        _localSettings.SaveSetting("EyeHome_EyeModel", file[0].Path.AbsolutePath);
+        // Path.AbsolutePath is URI-escaped (spaces -> %20, non-ASCII -> %XX), which File.Exists can't resolve
+        var modelPath = file[0].TryGetLocalPath();
+        if (modelPath is null) return;
+
+        _localSettings.SaveSetting("EyeHome_EyeModel", modelPath);
 
         await vm.ReloadEyeInference();
 
