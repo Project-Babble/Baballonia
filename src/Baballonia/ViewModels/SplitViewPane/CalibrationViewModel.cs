@@ -11,6 +11,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading;
 
 namespace Baballonia.ViewModels.SplitViewPane;
 
@@ -26,7 +27,12 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
     private ILocalSettingsService _settingsService { get; }
     private readonly ICalibrationService _calibrationService;
     private readonly ProcessingLoopService _processingLoopService;
-    private readonly EyePipelineManager _eyePipelineManager;
+    // Separate latest values prevent a busy face camera from displacing an eye update.
+    private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
+    private float[]? _latestEye;
+    private float[]? _latestFace;
+    private bool _refreshingBounds;
+    private bool _disposed;
 
     private readonly Dictionary<string, int> _eyeKeyIndexMap;
     private readonly Dictionary<string, int> _faceKeyIndexMap;
@@ -38,7 +44,6 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
 
     public CalibrationViewModel(EyePipelineManager eyePipelineManager)
     {
-        _eyePipelineManager = eyePipelineManager;
         _settingsService = Ioc.Default.GetService<ILocalSettingsService>()!;
         _calibrationService = Ioc.Default.GetService<ICalibrationService>()!;
         _processingLoopService = Ioc.Default.GetService<ProcessingLoopService>()!;
@@ -120,12 +125,6 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
             new("TongueTwistRight")
         ];
 
-        foreach (var setting in EyeSettings.Concat(JawSettings).Concat(CheekSettings)
-                     .Concat(NoseSettings).Concat(MouthSettings).Concat(TongueSettings))
-        {
-            setting.PropertyChanged += OnSettingChanged;
-        }
-
         // Convert dictionary order into index mapping
         _eyeKeyIndexMap = new Dictionary<string, int>
         {
@@ -147,16 +146,8 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
             .Select((key, index) => new { key, index })
             .ToDictionary(x => x.key, x => x.index);
 
-        PropertyChanged += (o, p) =>
-        {
-            var propertyInfo = GetType().GetProperty(p.PropertyName!);
-            object value = propertyInfo?.GetValue(this)!;
-            if (value is float floatValue)
-            {
-                if (p.PropertyName == null) return;
-                _calibrationService.SetExpression(p.PropertyName!, floatValue);
-            }
-        };
+        foreach (var setting in AllSettings())
+            setting.PropertyChanged += OnSettingChanged;
 
         _processingLoopService.ExpressionChangeEvent += ExpressionUpdateHandler;
         _calibrationService.AutoCalibrationReset += OnAutoCalibrationReset;
@@ -165,7 +156,13 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
 
         LoadInitialSettings();
         _settingsService.Load(this);
+        _previewTimer.Tick += RefreshPreview;
+        _previewTimer.Start();
     }
+
+    private IEnumerable<SliderBindableSetting> AllSettings() =>
+        EyeSettings.Concat(JawSettings).Concat(CheekSettings)
+            .Concat(NoseSettings).Concat(MouthSettings).Concat(TongueSettings);
 
     private void OnAutoCalibrationReset()
     {
@@ -182,6 +179,7 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
     {
         Dispatcher.UIThread.Post(() =>
         {
+            if (_disposed) return;
             IsManualCalibrationEnabled = !enabled;
             LoadInitialSettings();
         });
@@ -189,24 +187,29 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
 
     private void ExpressionUpdateHandler(ProcessingLoopService.Expressions expressions)
     {
-        if(expressions.FaceExpression != null)
-            Dispatcher.UIThread.Post(() =>
-            {
-                ApplyCurrentFaceExpressionValues(expressions.FaceExpression, CheekSettings);
-                ApplyCurrentFaceExpressionValues(expressions.FaceExpression, MouthSettings);
-                ApplyCurrentFaceExpressionValues(expressions.FaceExpression, JawSettings);
-                ApplyCurrentFaceExpressionValues(expressions.FaceExpression, NoseSettings);
-                ApplyCurrentFaceExpressionValues(expressions.FaceExpression, TongueSettings);
-            });
-        if(expressions.EyeExpression != null)
-            Dispatcher.UIThread.Post(() =>
-            {
-                ApplyCurrentEyeExpressionValues(expressions.EyeExpression, EyeSettings);
-            });
+        if (expressions.FaceExpression != null)
+            Interlocked.Exchange(ref _latestFace, expressions.FaceExpression);
+        if (expressions.EyeExpression != null)
+            Interlocked.Exchange(ref _latestEye, expressions.EyeExpression);
     }
+
+    private void RefreshPreview(object? sender, EventArgs e)
+    {
+        if (Interlocked.Exchange(ref _latestFace, null) is { } face)
+        {
+            ApplyCurrentFaceExpressionValues(face, CheekSettings);
+            ApplyCurrentFaceExpressionValues(face, MouthSettings);
+            ApplyCurrentFaceExpressionValues(face, JawSettings);
+            ApplyCurrentFaceExpressionValues(face, NoseSettings);
+            ApplyCurrentFaceExpressionValues(face, TongueSettings);
+        }
+        if (Interlocked.Exchange(ref _latestEye, null) is { } eye)
+            ApplyCurrentEyeExpressionValues(eye, EyeSettings);
+    }
+
     private void OnSettingChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (sender is not SliderBindableSetting setting) return;
+        if (_refreshingBounds || sender is not SliderBindableSetting setting || _calibrationService.AutoCalibrationEnabled) return;
 
         if (e.PropertyName is nameof(SliderBindableSetting.Lower))
         {
@@ -269,11 +272,8 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
         if (!upperChanged && !lowerChanged)
             return;
 
-        // Temporarily unhook to avoid circular writes back to CalibrationService
-        setting.PropertyChanged -= OnSettingChanged;
         if (upperChanged) setting.Upper = calParam.Upper;
         if (lowerChanged) setting.Lower = calParam.Lower;
-        setting.PropertyChanged += OnSettingChanged;
     }
 
     [RelayCommand(CanExecute = nameof(IsManualCalibrationEnabled))]
@@ -292,29 +292,35 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
 
     private void LoadInitialSettings()
     {
-        LoadInitialSettings(EyeSettings);
-        LoadInitialSettings(CheekSettings);
-        LoadInitialSettings(JawSettings);
-        LoadInitialSettings(MouthSettings);
-        LoadInitialSettings(NoseSettings);
-        LoadInitialSettings(TongueSettings);
-    }
-
-    private void LoadInitialSettings(IEnumerable<SliderBindableSetting> settings)
-    {
-        foreach (var setting in settings)
+        if (_disposed) return;
+        _refreshingBounds = true;
+        try
         {
-            var val = _calibrationService.GetExpressionSettings(setting.Name);
-            setting.Lower = val.Lower;
-            setting.Upper = val.Upper;
-            setting.Min = val.Min;
-            setting.Max = val.Max;
+            foreach (var setting in AllSettings())
+            {
+                var val = _calibrationService.GetExpressionSettings(setting.Name);
+                setting.Lower = val.Lower;
+                setting.Upper = val.Upper;
+                setting.Min = val.Min;
+                setting.Max = val.Max;
+            }
+        }
+        finally
+        {
+            _refreshingBounds = false;
         }
     }
 
     public void Dispose()
     {
-        // _processingLoopService.ExpressionUpdateEvent -= ExpressionUpdateHandler;
+        if (_disposed) return;
+        _disposed = true;
+        _previewTimer.Stop();
+        _previewTimer.Tick -= RefreshPreview;
+        _processingLoopService.ExpressionChangeEvent -= ExpressionUpdateHandler;
+        _calibrationService.AutoCalibrationReset -= OnAutoCalibrationReset;
         _calibrationService.AutoCalibrationEnabledChanged -= OnAutoCalibrationEnabledChanged;
+        foreach (var setting in AllSettings())
+            setting.PropertyChanged -= OnSettingChanged;
     }
 }

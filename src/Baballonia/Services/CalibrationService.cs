@@ -1,15 +1,14 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Baballonia.Contracts;
 using Baballonia.Services.Calibration;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
 
 namespace Baballonia.Services;
 
-public class CalibrationService : ICalibrationService
+public class CalibrationService : ICalibrationService, IDisposable
 {
     private const float AutoCalSeed = 0.5f;
 
@@ -93,100 +92,118 @@ public class CalibrationService : ICalibrationService
     private readonly ConcurrentDictionary<string, CalibrationParameter> _expressionSettings = new();
 
     private readonly ILocalSettingsService _localSettingsService;
-    private readonly ProcessingLoopService _processingLoopService;
-
-    private bool _autoCalibrationEnabled;
+    private readonly ProcessingLoopService? _processingLoopService;
+    private readonly object _updateGate = new();
+    private readonly object _saveGate = new();
+    private readonly Timer _saveTimer;
+    private bool _dirty;
+    private bool _disposed;
+    private volatile bool _autoCalibrationEnabled;
 
     public bool AutoCalibrationEnabled
     {
         get => _autoCalibrationEnabled;
         set
         {
-            if (_autoCalibrationEnabled == value)
-                return;
+            lock (_updateGate)
+            {
+                if (_disposed || _autoCalibrationEnabled == value)
+                    return;
 
-            _autoCalibrationEnabled = value;
+                _autoCalibrationEnabled = value;
+            }
+
+            if (!value)
+                FlushPendingSettings();
             AutoCalibrationEnabledChanged?.Invoke(value);
         }
     }
 
     public event Action? AutoCalibrationReset;
-
     public event Action<bool>? AutoCalibrationEnabledChanged;
 
-    public CalibrationService(ILocalSettingsService localSettingsService, ProcessingLoopService processingLoopService)
+    public CalibrationService(ILocalSettingsService localSettingsService, ProcessingLoopService? processingLoopService = null)
     {
         _localSettingsService = localSettingsService;
         _processingLoopService = processingLoopService;
+        _saveTimer = new Timer(_ => FlushPendingSettings());
 
-        // Restore the persisted toggle here, as AppSettingsViewModel is only created when its page is opened
+        // AppSettingsViewModel is only created when its page is opened.
         _autoCalibrationEnabled = _localSettingsService.ReadSetting("AppSettings_AutoCalibrationEnabled", false);
-
-        _processingLoopService.ExpressionChangeEvent += OnExpressionChanged;
-
         Load();
+        if (_processingLoopService != null)
+            _processingLoopService.ExpressionChangeEvent += UpdateAutoCalibration;
     }
 
-    private void OnExpressionChanged(ProcessingLoopService.Expressions expressions)
+    public void UpdateAutoCalibration(ProcessingLoopService.Expressions expressions)
     {
-        if (!AutoCalibrationEnabled)
+        if (!_autoCalibrationEnabled)
             return;
 
-        // Auto-calibrate face expressions (indexed same as ParameterSenderService.FaceExpressionMap)
-        if (expressions.FaceExpression != null)
+        lock (_updateGate)
         {
-            for (var i = 0; i < FaceExpressionNames.Length && i < expressions.FaceExpression.Length; i++)
+            if (!_autoCalibrationEnabled || _disposed)
+                return;
+
+            bool changed = false;
+            if (expressions.FaceExpression is { } face)
             {
-                var name = FaceExpressionNames[i];
-                var rawValue = expressions.FaceExpression[i];
-                if (_expressionSettings.TryGetValue(name, out var param))
-                {
-                    if (rawValue > param.Upper) param.Upper = rawValue;
-                    if (rawValue < param.Lower) param.Lower = rawValue;
-                }
+                for (int i = 0; i < FaceExpressionNames.Length && i < face.Length; i++)
+                    changed |= ExpandRange(FaceExpressionNames[i], face[i]);
+            }
+
+            if (expressions.EyeExpression is { } eye)
+            {
+                foreach (var (name, index) in EyeLidExpressions)
+                    if (index < eye.Length)
+                        changed |= ExpandRange(name, eye[index]);
+            }
+
+            // Keep JSON serialization off both inference threads. A steady stream of changes
+            // must not keep postponing the save indefinitely.
+            if (changed && !_dirty)
+            {
+                _dirty = true;
+                _saveTimer.Change(TimeSpan.FromSeconds(4), Timeout.InfiniteTimeSpan);
             }
         }
+    }
 
-        // Auto-calibrate eye lid expressions
-        if (expressions.EyeExpression != null)
-        {
-            foreach (var (name, index) in EyeLidExpressions)
-            {
-                if (index >= expressions.EyeExpression.Length)
-                    continue;
+    private bool ExpandRange(string name, float sample)
+    {
+        if (!float.IsFinite(sample) || !_expressionSettings.TryGetValue(name, out var current) ||
+            (sample >= current.Lower && sample <= current.Upper))
+            return false;
 
-                var rawValue = expressions.EyeExpression[index];
-                if (_expressionSettings.TryGetValue(name, out var param))
-                {
-                    if (rawValue > param.Upper) param.Upper = rawValue;
-                    if (rawValue < param.Lower) param.Lower = rawValue;
-                }
-            }
-        }
-
-        SaveAsync();
+        // Readers in the OSC and UI paths may still hold the previous bounds.
+        _expressionSettings[name] = new CalibrationParameter(
+            Math.Min(sample, current.Lower), Math.Max(sample, current.Upper), current.Min, current.Max);
+        return true;
     }
 
     public void SetExpression(string expression, float value)
     {
-        if (string.IsNullOrEmpty(expression))
+        if (string.IsNullOrEmpty(expression) || !float.IsFinite(value))
             return;
 
-        if (!expression.EndsWith("Lower") && !expression.EndsWith("Upper")) return;
+        var isUpper = expression.EndsWith("Upper", StringComparison.Ordinal);
+        if (!isUpper && !expression.EndsWith("Lower", StringComparison.Ordinal))
+            return;
 
-        var isUpper = expression.EndsWith("Upper");
-        var parameterName = expression[..^5]; // Remove "Upper"/"Lower", both 5 letters in size :3
+        var name = expression[..^5];
+        lock (_updateGate)
+        {
+            if (_disposed || !_expressionSettings.TryGetValue(name, out var current))
+                return;
 
-        _expressionSettings.TryGetValue(parameterName, out var currentSettings);
+            if ((isUpper ? current.Upper : current.Lower) == value)
+                return;
 
-        var lower = isUpper ? currentSettings!.Lower : value;
-        var upper = isUpper ? value : currentSettings!.Upper;
-        var min = currentSettings!.Min;
-        var max = currentSettings.Max;
-
-        var param = new CalibrationParameter(lower, upper, min, max);
-        _expressionSettings[parameterName] = param;
-        SaveAsync();
+            _expressionSettings[name] = new CalibrationParameter(
+                isUpper ? current.Lower : value, isUpper ? value : current.Upper, current.Min, current.Max);
+            _dirty = true;
+        }
+        FlushPendingSettings();
     }
 
     public CalibrationParameter GetExpressionSettings(string parameterName)
@@ -211,9 +228,22 @@ public class CalibrationService : ICalibrationService
         return isUpper ? currentSettings.Upper : currentSettings.Lower;
     }
 
-    private void SaveAsync()
+    public void FlushPendingSettings()
     {
-        _localSettingsService.SaveSetting("CalibrationParams", _expressionSettings);
+        // Serialize snapshots in order, allowing workers to update ranges while a save runs.
+        lock (_saveGate)
+        {
+            Dictionary<string, CalibrationParameter> snapshot;
+            lock (_updateGate)
+            {
+                if (!_dirty) return;
+
+                _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                _dirty = false;
+                snapshot = new Dictionary<string, CalibrationParameter>(_expressionSettings);
+            }
+            _localSettingsService.SaveSetting("CalibrationParams", snapshot);
+        }
     }
 
     private void Load()
@@ -249,56 +279,57 @@ public class CalibrationService : ICalibrationService
         }
     }
 
-    public void ResetValues()
-    {
-        foreach (var parameter in _expressionSettings.Values)
-        {
-            parameter.Lower = parameter.Min;
-            parameter.Upper = parameter.Max;
-        }
-        SaveAsync();
-    }
+    public void ResetValues() => ResetBounds(lower: true, upper: true);
+    public void ResetMinimums() => ResetBounds(lower: true, upper: false);
+    public void ResetMaximums() => ResetBounds(lower: false, upper: true);
 
-    public void ResetMinimums()
+    private void ResetBounds(bool lower, bool upper)
     {
-        foreach (var parameter in _expressionSettings.Values)
+        lock (_updateGate)
         {
-            parameter.Lower = parameter.Min;
+            if (_disposed) return;
+            foreach (var (name, current) in _expressionSettings)
+            {
+                _expressionSettings[name] = new CalibrationParameter(
+                    lower ? current.Min : current.Lower, upper ? current.Max : current.Upper, current.Min, current.Max);
+            }
+            _dirty = true;
         }
-        SaveAsync();
-    }
-
-    public void ResetMaximums()
-    {
-        foreach (var parameter in _expressionSettings.Values)
-        {
-            parameter.Upper = parameter.Max;
-        }
-        SaveAsync();
+        FlushPendingSettings();
     }
 
     public void ResetAutoCalibration()
     {
-        // Reset Lower/Upper to seed values for all face expressions and eye lids
-        foreach (var name in FaceExpressionNames)
+        lock (_updateGate)
         {
-            if (_expressionSettings.TryGetValue(name, out var param))
-            {
-                param.Lower = AutoCalSeed;
-                param.Upper = AutoCalSeed;
-            }
-        }
+            if (_disposed) return;
+            foreach (var name in FaceExpressionNames)
+                SeedRange(name);
 
-        foreach (var (name, _) in EyeLidExpressions)
-        {
-            if (_expressionSettings.TryGetValue(name, out var param))
-            {
-                param.Lower = AutoCalSeed;
-                param.Upper = AutoCalSeed;
-            }
+            foreach (var (name, _) in EyeLidExpressions)
+                SeedRange(name);
+            _dirty = true;
         }
-
-        SaveAsync();
+        FlushPendingSettings();
         AutoCalibrationReset?.Invoke();
+    }
+
+    private void SeedRange(string name)
+    {
+        if (_expressionSettings.TryGetValue(name, out var current))
+            _expressionSettings[name] = new CalibrationParameter(AutoCalSeed, AutoCalSeed, current.Min, current.Max);
+    }
+
+    public void Dispose()
+    {
+        lock (_updateGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        if (_processingLoopService != null)
+            _processingLoopService.ExpressionChangeEvent -= UpdateAutoCalibration;
+        FlushPendingSettings();
+        _saveTimer.Dispose();
     }
 }
