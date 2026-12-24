@@ -58,29 +58,30 @@ public sealed class Frame
     /// <summary>
     /// Decode left JPEG to grayscale image. Caller owns returned <see cref="Mat"/>.
     /// </summary>
-    public Mat DecodeLeftGray()
-    {
-        if (LeftJpeg.Length == 0) return new Mat();
-        using var buf = Mat.FromPixelData(1, LeftJpeg.Length, MatType.CV_8UC1, LeftJpeg);
-        var bgr = Cv2.ImDecode(buf, ImreadModes.Color);
-        if (bgr.Empty()) return new Mat();
-        var gray = new Mat();
-        Cv2.CvtColor(bgr, gray, ColorConversionCodes.BGR2GRAY);
-        return gray;
-    }
+    public Mat DecodeLeftGray() => DecodeGray(LeftJpeg);
 
     /// <summary>
     /// Decode right JPEG to grayscale image. Caller owns returned <see cref="Mat"/>.
     /// </summary>
-    public Mat DecodeRightGray()
+    public Mat DecodeRightGray() => DecodeGray(RightJpeg);
+
+    private static Mat DecodeGray(byte[] jpeg)
     {
-        if (RightJpeg.Length == 0) return new Mat();
-        using var buf = Mat.FromPixelData(1, RightJpeg.Length, MatType.CV_8UC1, RightJpeg);
-        var bgr = Cv2.ImDecode(buf, ImreadModes.Color);
+        if (jpeg.Length == 0) return new Mat();
+        using var buf = Mat.FromPixelData(1, jpeg.Length, MatType.CV_8UC1, jpeg);
+        using var bgr = Cv2.ImDecode(buf, ImreadModes.Color);
         if (bgr.Empty()) return new Mat();
         var gray = new Mat();
-        Cv2.CvtColor(bgr, gray, ColorConversionCodes.BGR2GRAY);
-        return gray;
+        try
+        {
+            Cv2.CvtColor(bgr, gray, ColorConversionCodes.BGR2GRAY);
+            return gray;
+        }
+        catch
+        {
+            gray.Dispose();
+            throw;
+        }
     }
 
     // Frame corruption detection

@@ -293,20 +293,16 @@ public class Device : IDisposable {
         if (ret < 0) throw new Exception($"VIDIOC_STREAMON failed: errno={Marshal.GetLastWin32Error()}");
     }
 
-    private readonly Data.pollfd[] _pollDescriptors = new Data.pollfd[1];
-
     public bool FrameReady(int timeoutMs = 0)
     {
-        var fds = _pollDescriptors;
-        fds[0] = new Data.pollfd { fd = _fileDescriptor, events = Data.POLLIN };
-
-        var ret = NativeMethods.poll(fds, 1, timeoutMs);
+        var descriptor = new Data.pollfd { fd = _fileDescriptor, events = Data.POLLIN };
+        var ret = NativeMethods.poll(ref descriptor, 1, timeoutMs);
         if (ret < 0)
             throw new Exception($"poll failed: errno={Marshal.GetLastWin32Error()}");
 
-        var revents = fds[0].revents;
-
-        if ((revents & Data.POLLERR) != 0 || (revents & Data.POLLHUP) != 0)
+        // An invalid descriptor makes every poll return immediately, even with a timeout.
+        var revents = descriptor.revents;
+        if ((revents & (Data.POLLERR | Data.POLLHUP | Data.POLLNVAL)) != 0)
             throw new Exception("Device disconnected or error on file descriptor");
 
         return (revents & Data.POLLIN) != 0;

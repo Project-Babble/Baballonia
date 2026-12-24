@@ -50,8 +50,7 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
                     if (capture.Read(original) && original.IsContinuous() &&
                         original.Total() * original.ElemSize() >= 400 * 400 * 2 && !_stopRequested)
                     {
-                        using var yuyv = Mat.FromPixelData(400, 400, MatType.CV_8UC2, original.Data);
-                        var frame = processor.Process(yuyv);
+                        var frame = processor.Process(original.Data, 400, 400 * 2);
                         IsReady = true;
                         SetRawMat(frame);
                         continue;

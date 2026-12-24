@@ -41,5 +41,5 @@ internal static class NativeMethods {
     public static extern int munmap(IntPtr addr, uint length);
 
     [DllImport("libc", SetLastError = true)]
-    public static extern int poll([In, Out] Data.pollfd[] fds, uint nfds, int timeout);
+    public static extern int poll(ref Data.pollfd descriptor, nuint nfds, int timeout);
 }

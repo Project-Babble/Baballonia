@@ -54,6 +54,7 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
     private void ReadFrames(TaskCompletionSource<bool> opened)
     {
         // The reader owns the handle, including release. Never race a blocked native Read with Dispose.
+        Mat? frame = null;
         try
         {
             const string prefix = "/dev/video";
@@ -70,8 +71,9 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
             opened.TrySetResult(true);
             while (!_stopRequested)
             {
-                // A successful hand-off gives the consumer exclusive ownership of this Mat.
-                Mat? frame = new();
+                // Reuse the empty destination while disconnected. A successful hand-off
+                // gives the consumer exclusive ownership and requires a new destination.
+                frame ??= new Mat();
                 try
                 {
                     if (capture.Read(frame) && !frame.Empty() && !_stopRequested)
@@ -86,11 +88,6 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
                 {
                     if (IsReady) Logger.LogWarning(ex, "Camera read failed");
                 }
-                finally
-                {
-                    frame?.Dispose();
-                }
-
                 IsReady = false;
                 if (!_stopRequested) Thread.Sleep(10); // A disconnected camera can fail immediately.
             }
@@ -101,6 +98,7 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
         }
         finally
         {
+            frame?.Dispose();
             IsReady = false;
             ClearRawMat();
             opened.TrySetResult(false);

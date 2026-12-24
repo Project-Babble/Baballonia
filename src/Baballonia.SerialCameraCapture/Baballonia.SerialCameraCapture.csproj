@@ -12,6 +12,7 @@
 
     <ItemGroup>
       <ProjectReference Include="..\Baballonia.SDK\Baballonia.SDK.csproj" />
+      <InternalsVisibleTo Include="Baballonia.Tests" />
     </ItemGroup>
 
 </Project>

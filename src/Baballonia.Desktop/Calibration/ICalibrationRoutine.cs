@@ -94,8 +94,21 @@ public abstract class PositionalAwareCaptureStep(string name, uint flags, TimeSp
         if (!ShouldCollect)
             return;
 
-        var images = frame.image.Split();
-        PositionalBinCollector.AddFrame(images[1], images[0]);
+        CollectFrame(frame.image);
+    }
+
+    protected Frame? CollectFrame(Mat image)
+    {
+        var images = image.Split();
+        try
+        {
+            return PositionalBinCollector.AddFrame(images[1], images[0]);
+        }
+        finally
+        {
+            // The collector retains only the encoded JPEGs.
+            foreach (var channel in images) channel.Dispose();
+        }
     }
 
     protected void StartCollecting()
@@ -140,7 +153,14 @@ public abstract class BaseCaptureStep(string name, uint flags, TimeSpan time) : 
             return;
 
         var images = frame.image.Split();
-        AddFrame(images);
+        try
+        {
+            AddFrame(images);
+        }
+        finally
+        {
+            foreach (var channel in images) channel.Dispose();
+        }
     }
 
     public virtual Frame AddFrame(Mat[] images)
@@ -200,8 +220,7 @@ public class GazeCaptureStep(IEyePipelineEventBus bus, TimeSpan time) : BasePosi
             return;
         if (_posDataTimer.Elapsed <= _posDataTimeout)
         {
-            var images = frame.image.Split();
-            var f = PositionalBinCollector.AddFrame(images[1], images[0]);
+            var f = CollectFrame(frame.image);
             if (f is not null)
             {
                 f.Header = f.Header with
@@ -316,10 +335,10 @@ public class TrainerCalibrationStep(ITrainerService overlayTrainer) : ICalibrati
         dispatcher.Dispatch(new RunVariableLenghtRoutinePacket(Name, TimeSpan.FromSeconds(120)));
         var onProgressHandler = (TrainerProgressReportPacket packet) => { dispatcher.Dispatch(packet); };
         overlayTrainer.OnProgress += onProgressHandler;
-        overlayTrainer.RunTraining(Path.Combine(Utils.ModelDataDirectory, "user_cal.bin"),
-            Path.Combine(Utils.ModelDataDirectory, "tuned_temporal_eye_tracking_latest.onnx"));
         try
         {
+            overlayTrainer.RunTraining(Path.Combine(Utils.ModelDataDirectory, "user_cal.bin"),
+                Path.Combine(Utils.ModelDataDirectory, "tuned_temporal_eye_tracking_latest.onnx"));
             await overlayTrainer.WaitAsync().WaitAsync(ct);
         }
         finally

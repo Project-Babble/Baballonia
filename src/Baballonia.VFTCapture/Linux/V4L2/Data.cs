@@ -217,4 +217,5 @@ public class Data {
     public const short POLLIN  = 0x0001;
     public const short POLLERR = 0x0008;
     public const short POLLHUP = 0x0010;
+    public const short POLLNVAL = 0x0020;
 }

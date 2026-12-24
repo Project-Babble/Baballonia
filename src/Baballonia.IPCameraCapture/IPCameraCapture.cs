@@ -114,8 +114,8 @@ public sealed class IpCameraCapture : Capture
 
     private async Task RunAsync(Uri uri, CancellationToken stop)
     {
-        // Reuse the same storage through reconnects, including failures before the first JPEG arrives.
-        var buffer = GC.AllocateUninitializedArray<byte>(_options.MaxFrameBufferSize);
+        // Reuse capacity through reconnects, without reserving the frame limit for every camera.
+        var buffer = new FrameBuffer(_options);
         using var client = new HttpClient(new SocketsHttpHandler
         {
             ConnectTimeout = _options.ConnectTimeout,
@@ -172,7 +172,26 @@ public sealed class IpCameraCapture : Capture
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
 
-    private async Task ReadFramesAsync(Stream stream, byte[] buffer, CancellationToken stop)
+    internal sealed class FrameBuffer(IpCameraCaptureOptions options)
+    {
+        public byte[] Bytes { get; private set; } = [];
+
+        public Memory<byte> PrepareRead(int count)
+        {
+            // Keep the same read size even when a partial JPEG spans multiple chunks.
+            var length = Math.Min(options.ChunkBufferSize, options.MaxFrameBufferSize - count);
+            if (Bytes.Length - count < length)
+            {
+                var capacity = Math.Max(count + length, Math.Max(32 * 1024, 2L * Bytes.Length));
+                var next = GC.AllocateUninitializedArray<byte>((int)Math.Min(capacity, options.MaxFrameBufferSize));
+                Bytes.AsSpan(0, count).CopyTo(next);
+                Bytes = next;
+            }
+            return Bytes.AsMemory(count, length);
+        }
+    }
+
+    private async Task ReadFramesAsync(Stream stream, FrameBuffer buffer, CancellationToken stop)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         var lastFrame = Stopwatch.GetTimestamp();
@@ -186,8 +205,7 @@ public sealed class IpCameraCapture : Capture
             int read;
             try
             {
-                var length = Math.Min(_options.ChunkBufferSize, buffer.Length - count);
-                read = await stream.ReadAsync(buffer.AsMemory(count, length), timeout.Token).ConfigureAwait(false);
+                read = await stream.ReadAsync(buffer.PrepareRead(count), timeout.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!stop.IsCancellationRequested)
             {
@@ -196,7 +214,7 @@ public sealed class IpCameraCapture : Capture
             timeout.CancelAfter(Timeout.InfiniteTimeSpan);
             if (read == 0) throw new EndOfStreamException("Camera stream ended (EOF).");
 
-            var frame = ParseLatest(buffer, ref count, read);
+            var frame = ParseLatest(buffer.Bytes, ref count, read);
             if (frame == null) continue;
             lastFrame = Stopwatch.GetTimestamp();
             if (!IsReady)
@@ -264,7 +282,7 @@ public sealed class IpCameraCapture : Capture
             if (frame == null) RecordDecodeError();
         }
 
-        if (start == 0 && data.Length == buffer.Length)
+        if (start == 0 && data.Length == _options.MaxFrameBufferSize)
         {
             RecordDecodeError();
             start = -1;

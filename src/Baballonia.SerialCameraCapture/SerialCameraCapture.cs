@@ -59,16 +59,17 @@ public sealed class SerialCameraCapture(string source, ILogger<SerialCameraCaptu
             {
                 await stream.ReadExactlyAsync(buffer.AsMemory(0, sizeof(ulong))).ConfigureAwait(false);
                 var header = BinaryPrimitives.ReadUInt64LittleEndian(buffer);
-                while ((header & EtvrHeaderMask) != EtvrHeader)
-                {
-                    await stream.ReadExactlyAsync(buffer.AsMemory(0, 1)).ConfigureAwait(false);
-                    header = header >> 8 | (ulong)buffer[0] << 56;
-                }
+                if ((header & EtvrHeaderMask) != EtvrHeader)
+                    header = await ResyncHeaderAsync(stream, buffer).ConfigureAwait(false);
 
                 var jpegSize = (ushort)(header >> BitOperations.TrailingZeroCount(~EtvrHeaderMask));
                 if (jpegSize < 4) continue;
                 if (buffer.Length < jpegSize)
-                    Array.Resize(ref buffer, jpegSize);
+                {
+                    // The previous JPEG is no longer needed. Grow geometrically without copying it.
+                    var capacity = Math.Min(ushort.MaxValue, Math.Max(jpegSize, 2 * buffer.Length));
+                    buffer = GC.AllocateUninitializedArray<byte>(capacity);
+                }
 
                 BinaryPrimitives.WriteUInt16LittleEndian(buffer, 0xd8ff);
                 await stream.ReadExactlyAsync(buffer.AsMemory(2, jpegSize - 2)).ConfigureAwait(false);
@@ -87,6 +88,22 @@ public sealed class SerialCameraCapture(string source, ILogger<SerialCameraCaptu
                 Logger.LogWarning(ex, "Serial camera read failed");
                 await StopCapture().ConfigureAwait(false);
             }
+        }
+    }
+
+    internal static async ValueTask<ulong> ResyncHeaderAsync(Stream stream, Memory<byte> buffer)
+    {
+        // Keep the next possible FF-prefixed header. Only request enough bytes to complete
+        // that header, as a larger blocking serial read could delay the next good frame.
+        var window = buffer[..sizeof(ulong)];
+        while (true)
+        {
+            var next = window.Span[1..].IndexOf((byte)0xff);
+            var keep = next < 0 ? 0 : window.Length - (next + 1);
+            if (keep != 0) window.Span[^keep..].CopyTo(window.Span);
+            await stream.ReadExactlyAsync(window[keep..]).ConfigureAwait(false);
+            var header = BinaryPrimitives.ReadUInt64LittleEndian(window.Span);
+            if ((header & EtvrHeaderMask) == EtvrHeader) return header;
         }
     }
 

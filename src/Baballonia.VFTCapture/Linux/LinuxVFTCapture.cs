@@ -37,14 +37,15 @@ public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(sou
             if (device == null || _stopRequested) return;
             device.StartCapture();
             var pix = device.CurrentFormat.pix;
+            if (pix.width < VFTCommon.TrackingWidth)
+                throw new InvalidDataException("VFT frame is narrower than the tracking region.");
             var stride = Math.Max(pix.bytesperline, pix.width * 2L);
             using var processor = new VFTCommon.FrameProcessor();
 
             void Decode(IntPtr data, int length)
             {
                 if (length < stride * pix.height) return;
-                using var yuyv = Mat.FromPixelData((int)pix.height, (int)pix.width, MatType.CV_8UC2, data, stride);
-                SetRawMat(processor.Process(yuyv));
+                SetRawMat(processor.Process(data, (int)pix.height, stride));
             }
 
             IsReady = true;
