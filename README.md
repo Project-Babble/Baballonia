@@ -90,6 +90,7 @@ Baballonia supports many kinds of hardware for eye and face tracking:
 
 1. Run `git submodule update --init --recursive` to fetch the pinned dependencies, including VRCFaceTracking.Core and its SDK.
 1. Run the associated ``download_dependencies`` script for your given platform (``.ps1`` on Windows, ``.sh`` on Linux).
+   For guided face capture, use an authenticated GitHub CLI to fetch the matching overlay artifact, or set `BABBLE_OVERLAY_DIR` to the exported platform folder from [BabbleCalibration at 85310f1](https://github.com/Project-Babble/BabbleCalibration/tree/85310f1aeac27948467c0b9cfccccaa6b9975440). Release builds export it directly. The fallback overlay in BabbleCalibration 1.0.8 supports eye calibration only.
 2. If you are using an IDE, disable these projects:
 - `VRCFaceTracking`
 - `VRCFaceTracking.Baballonia`

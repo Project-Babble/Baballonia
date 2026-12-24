@@ -1,24 +1,45 @@
 #!/bin/bash
+set -euo pipefail
 
-calibrationDownloadPath="https://github.com/Project-Babble/BabbleCalibration/releases/latest/download/Linux.zip"
-trainerDownloadPath="https://github.com/Project-Babble/BabbleTrainer/releases/latest/download/BabbleTrainer-x64"
-espflashDownloadPath="https://github.com/esp-rs/espflash/releases/latest/download/espflash-x86_64-unknown-linux-gnu.zip"
+calibration="src/Baballonia.Desktop/Calibration/Linux"
+overlay="$calibration/Overlay"
+trainer="$calibration/Trainer"
+firmware="src/Baballonia/Firmware/Linux"
+arch=x64
+overlayName=Linux
+executable=BabbleCalibration.x86_64
+espArch=x86_64
+case "$(uname -m)" in
+  arm*|aarch64) arch=arm64; overlayName=Linux-ARM; executable=BabbleCalibration.arm64; espArch=aarch64 ;;
+esac
+mkdir -p "$overlay" "$trainer" "$firmware"
 
-isArm=$(uname -m)
-
-echo $isArm
-
-if [[ $isArm == *"arm"* || $isArm == "aarch64" ]]; then
-  calibrationDownloadPath="https://github.com/Project-Babble/BabbleCalibration/releases/latest/download/Linux-ARM.zip"
-  trainerDownloadPath="https://github.com/Project-Babble/BabbleTrainer/releases/latest/download/BabbleTrainer-arm64"
-  espflashDownloadPath="https://github.com/esp-rs/espflash/releases/latest/download/espflash-aarch64-unknown-linux-gnu.zip"
+if [[ -n "${BABBLE_OVERLAY_DIR:-}" ]]; then
+  cp -R "$BABBLE_OVERLAY_DIR/." "$overlay/"
+elif command -v gh >/dev/null && gh run download 51183566893 --repo Project-Babble/BabbleCalibration --name "$overlayName" --dir "$overlay"; then
+  echo "Using the guided face capture overlay"
+else
+  echo "Using the release overlay. Guided face capture requires a newer overlay than 1.0.8." >&2
+  curl -fsSL --retry 3 "https://github.com/Project-Babble/BabbleCalibration/releases/latest/download/$overlayName.zip" -o "$overlay/Linux.zip"
+  unzip -qo "$overlay/Linux.zip" -d "$overlay"
+  rm "$overlay/Linux.zip"
 fi
+chmod +x "$overlay/$executable"
 
-curl -Z -L $trainerDownloadPath -L $calibrationDownloadPath -L $espflashDownloadPath -o "src/Baballonia.Desktop/Calibration/Linux/Trainer/BabbleTrainer" -o "src/Baballonia.Desktop/Calibration/Linux/Overlay/Linux.zip" -o "src/Baballonia/Firmware/Linux/espflash.zip"
-chmod +x "src/Baballonia.Desktop/Calibration/Linux/Trainer/BabbleTrainer" || exit 1
+curl -fsSL --retry 3 "https://github.com/Project-Babble/BabbleTrainer/releases/download/1.5.2/BabbleTrainer-$arch" -o "$trainer/BabbleTrainer"
+chmod +x "$trainer/BabbleTrainer"
 
-unzip "src/Baballonia.Desktop/Calibration/Linux/Overlay/Linux.zip" -d "src/Baballonia.Desktop/Calibration/Linux/Overlay"
-rm "src/Baballonia.Desktop/Calibration/Linux/Overlay/Linux.zip"
+# Keep the trainer's pretrained backbone available on offline machines.
+model=timm/mobilenetv4_conv_small_050.e3000_r224_in1k
+revision=0ca27fbda87631d17b5a3d348af8e6b150dd9282
+cache="$trainer/hub/models--${model//\//--}"
+weights="$cache/snapshots/$revision/model.safetensors"
+mkdir -p "$cache/refs" "$(dirname "$weights")"
+curl -fsSL --retry 3 "https://huggingface.co/$model/resolve/$revision/model.safetensors" -o "$weights"
+echo "f99769e8f0623ac941ce18d53bbc54b5f38d499af91034e290501bf78efb733d  $weights" | sha256sum -c -
+printf '%s' "$revision" > "$cache/refs/main"
+curl -fsSL --retry 3 https://www.apache.org/licenses/LICENSE-2.0.txt -o "$cache/LICENSE.txt"
 
-unzip "src/Baballonia/Firmware/Linux/espflash.zip" -d "src/Baballonia/Firmware/Linux"
-rm "src/Baballonia/Firmware/Linux/espflash.zip"
+curl -fsSL --retry 3 "https://github.com/esp-rs/espflash/releases/latest/download/espflash-$espArch-unknown-linux-gnu.zip" -o "$firmware/espflash.zip"
+unzip -qo "$firmware/espflash.zip" -d "$firmware"
+rm "$firmware/espflash.zip"

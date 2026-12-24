@@ -96,7 +96,7 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
         if (!File.Exists(trainerPath))
             throw new FileNotFoundException(trainerPath + " not found");
 
-        Start(new ProcessStartInfo
+        var startInfo = new ProcessStartInfo
         {
             FileName = trainerPath,
             ArgumentList = { usercalbinPath, outputfilePath },
@@ -105,7 +105,14 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
             WorkingDirectory = basePath,
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden,
-        }, ct);
+        };
+        var cache = Path.Combine(basePath, "hub");
+        if (Directory.Exists(cache))
+        {
+            startInfo.Environment["HF_HUB_CACHE"] = cache;
+            startInfo.Environment["HF_HUB_OFFLINE"] = "1";
+        }
+        Start(startInfo, ct);
     }
 
     internal void Start(ProcessStartInfo startInfo, CancellationToken ct = default)

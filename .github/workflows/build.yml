@@ -28,7 +28,44 @@ on:
         default: false
 
 jobs:
+  # BabbleCalibration 1.0.8 silently ignores every guided face prompt.
+  # Export the matching revision instead of depending on expiring CI artifacts.
+  calibration:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Project-Babble/BabbleCalibration
+          ref: 85310f1aeac27948467c0b9cfccccaa6b9975440
+          persist-credentials: false
+      - uses: firebelley/godot-export@v7.0.0
+        id: export
+        with:
+          godot_executable_download_url: https://downloads.godotengine.org/?version=4.7.2&flavor=stable&slug=mono_linux_x86_64.zip&platform=linux.64
+          godot_export_templates_download_url: https://downloads.godotengine.org/?version=4.7.2&flavor=stable&slug=mono_export_templates.tpz&platform=templates
+          relative_project_path: ./
+          archive_output: false
+          cache: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Overlay-Windows
+          path: ${{ steps.export.outputs.build_directory }}/Windows/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Overlay-linux-x64
+          path: ${{ steps.export.outputs.build_directory }}/Linux/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Overlay-linux-arm64
+          path: ${{ steps.export.outputs.build_directory }}/Linux-ARM/*
+          if-no-files-found: error
+
   build-linux:
+    needs: calibration
     defaults:
       run:
         shell: bash
@@ -46,7 +83,13 @@ jobs:
         with:
           submodules: 'recursive'
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: Overlay-${{ matrix.arch }}
+          path: overlay
       - name: Download dependencies
+        env:
+          BABBLE_OVERLAY_DIR: overlay
         run: ./download_dependencies.sh
 
       #- name: Install dependencies
@@ -67,6 +110,7 @@ jobs:
           path: ${{ matrix.upload-path }}
 
   build-windows-x64:
+    needs: calibration
     defaults:
       run:
         shell: bash
@@ -85,7 +129,13 @@ jobs:
         with:
            arch: x64
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: Overlay-Windows
+          path: overlay
       - name: Download dependencies
+        env:
+          BABBLE_OVERLAY_DIR: overlay
         shell: pwsh
         run: ./download_dependencies.ps1
 
