@@ -2,6 +2,7 @@
 using Baballonia.Helpers;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -50,25 +51,32 @@ public class FirmwareSessionV1(ICommandSender commandSender, ILogger logger) : I
 
     private JsonDocument? ReadResponse(string responseJsonRootKey, TimeSpan timeout)
     {
+        // An unpaused board can keep emitting heartbeats while a command goes
+        // unanswered. Each heartbeat must consume the same response deadline.
+        var started = Stopwatch.GetTimestamp();
         while (true)
         {
             Thread.Sleep(10); // give it some breathing time
 
-            var json = _jsonExtractor.ReadUntilValidJson(() => commandSender.ReadLine(timeout), timeout);
+            var remaining = timeout - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) throw new TimeoutException("Timeout reached");
+            var json = _jsonExtractor.ReadUntilValidJson(() => commandSender.ReadLine(remaining), remaining);
             logger.LogDebug("Received json: {}", json.RootElement.GetRawText());
             if (JsonHasPrefix(json, responseJsonRootKey))
                 return json;
-            if (!JsonHasPrefix(json, "error")) continue;
-
-            var err = json.Deserialize<FirmwareResponses.Error>();
-            logger.LogError(err.error);
-            return null;
+            using (json)
+            {
+                if (!JsonHasPrefix(json, "error")) continue;
+                var err = json.Deserialize<FirmwareResponses.Error>();
+                logger.LogError(err.error);
+                return null;
+            }
         }
     }
 
     private FirmwareResponses.Heartbeat? WaitForHeartbeat()
     {
-        return WaitForHeartbeat(new TimeSpan(5000));
+        return WaitForHeartbeat(TimeSpan.FromSeconds(5));
     }
 
     public FirmwareResponses.Heartbeat? WaitForHeartbeat(TimeSpan timeout)
@@ -76,15 +84,8 @@ public class FirmwareSessionV1(ICommandSender commandSender, ILogger logger) : I
         _lock.Wait();
         try
         {
-            var startTime = DateTime.Now;
-            while (true)
-            {
-                if (DateTime.Now - startTime > timeout)
-                    throw new TimeoutException("Timeout reached");
-
-                var res = ReadResponse("heartbeat", timeout);
-                return res?.Deserialize<FirmwareResponses.Heartbeat>();
-            }
+            using var res = ReadResponse("heartbeat", timeout);
+            return res?.Deserialize<FirmwareResponses.Heartbeat>();
         }
         catch (TimeoutException)
         {

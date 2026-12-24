@@ -5,7 +5,6 @@ using Baballonia.Contracts;
 using Baballonia.Models;
 using Baballonia.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.DependencyInjection;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.Logging;
 using System;
@@ -25,9 +24,12 @@ namespace Baballonia.ViewModels.SplitViewPane;
 
 public partial class FirmwareViewModel : ViewModelBase, IDisposable
 {
-    private readonly FirmwareService _firmwareService = Ioc.Default.GetRequiredService<FirmwareService>();
-    private readonly ILogger<FirmwareViewModel> _logger = Ioc.Default.GetRequiredService<ILogger<FirmwareViewModel>>();
+    private readonly FirmwareService _firmwareService;
+    private readonly ILogger<FirmwareViewModel> _logger;
     private readonly Dictionary<string, IFirmwareSession> _firmwareSessions = new();
+    private readonly HashSet<IFirmwareSession> _paused = new();
+    private bool _disposed;
+    private bool _connecting;
     private readonly Dictionary<string, CancellationTokenSource> _animationCancellationTokens = new();
     private readonly FirmwareSessionFactory _firmwareSessionFactory;
 
@@ -79,8 +81,11 @@ public partial class FirmwareViewModel : ViewModelBase, IDisposable
 
     [ObservableProperty] private object? _deviceModeSelectedItem;
 
-    public FirmwareViewModel(FirmwareSessionFactory firmwareSessionFactory)
+    public FirmwareViewModel(FirmwareSessionFactory firmwareSessionFactory, FirmwareService firmwareService,
+        ILogger<FirmwareViewModel> logger)
     {
+        _firmwareService = firmwareService;
+        _logger = logger;
         _firmwareSessionFactory = firmwareSessionFactory;
         AvailableFirmwareTypes.Clear();
         var binaries = Directory.
@@ -142,7 +147,7 @@ public partial class FirmwareViewModel : ViewModelBase, IDisposable
         var cts = new CancellationTokenSource();
         _animationCancellationTokens[propertyName] = cts;
 
-        _ = Task.Run(async () => await AnimateEllipsesAsync(baseText, propertyName, cts.Token));
+        _ = AnimateEllipsesAsync(baseText, propertyName, cts.Token);
     }
 
     private void StopButtonAnimation(string propertyName)
@@ -156,65 +161,55 @@ public partial class FirmwareViewModel : ViewModelBase, IDisposable
     partial void OnSelectedSerialPortChanged(string? oldValue, string? newValue)
     {
         IsDeviceSelectionPresent = !string.IsNullOrEmpty(newValue);
-        if (IsDeviceSelectionPresent)
-        {
-            SelectedSerialPort = newValue;
-        }
-        else
-        {
-            IsValidDeviceSelected = false;
-        }
+        // Typing in the editable combo box invalidates the *previous* connection.
+        IsValidDeviceSelected = false;
     }
 
     [RelayCommand]
     private async Task SelectSerialPort()
     {
-        // No, 'openiristracker' is not a valid COM object or device path
-        if (IsDeviceSelectionPresent && CanConnect(SelectedSerialPort!))
+        var port = SelectedSerialPort;
+        if (string.IsNullOrEmpty(port) || !CanConnect(port) || RefreshSerialPortsCommand.IsRunning || IsFlashing)
+            return;
+
+        _connecting = true;
+        try
         {
-            // If we haven't already refreshed, create the new firmware session for the
-            // Manually typed in tracker
-            if (!_firmwareSessions.ContainsKey(SelectedSerialPort!))
+            if (!_firmwareSessions.TryGetValue(port, out var session))
             {
-                var s = await _firmwareSessionFactory.TryOpenSessionAsync(SelectedSerialPort!);
-                // TODO:
-                // ??????? what to do if we cant open session????
-                _firmwareSessions.Add(SelectedSerialPort!, s);
+                session = await _firmwareSessionFactory.TryOpenSessionAsync(port);
+                if (_disposed || port != SelectedSerialPort)
+                {
+                    session?.Dispose();
+                    return;
+                }
+                if (session != null) _firmwareSessions.Add(port, session);
             }
 
-            if (_firmwareSessions.TryGetValue(SelectedSerialPort!, out var session))
+            if (session?.Version == new Version(0, 0, 0))
             {
-                if (session == null)
-                {
-                    IsValidDeviceSelected = false;
-                }
-                else if (session.Version < new Version(0, 0, 1))      // open v1 device. v1 devices do not report version, but they respond to commands
-                {
-                    var res = await TrySendCommandAsync(new FirmwareRequests.SetPausedRequest(true),
-                        TimeSpan.FromSeconds(5));
-                    IsValidDeviceSelected = res.IsSuccess;
-                }
-                else if (session.Version >= new Version(0, 2, 0)) // open v2 device. v2 devices report version and respond to commands
-                {
-                    IsValidDeviceSelected = true;
-                }
-                else
-                {
-                    IsValidDeviceSelected = false;               // wtf?
-                }
+                _paused.Add(session);
+                var res = await TrySendCommandAsync(new FirmwareRequests.SetPausedRequest(true),
+                    TimeSpan.FromSeconds(5));
+                if (_disposed || port != SelectedSerialPort) return;
+                IsValidDeviceSelected = res.IsSuccess;
             }
             else
             {
-                IsValidDeviceSelected = false;                    // open legacy device. legacy devices do not have versions or commands
+                IsValidDeviceSelected = session?.Version >= new Version(0, 2, 0);
             }
 
-            SelectTracker = IsValidDeviceSelected ?
-                Resources.Firmware_SelectTracker_Connected :
-                Resources.Firmware_SelectTracker_NoResponse;
-
-            await Task.Delay(3000);
-            SelectTracker = Resources.Firmware_SelectTracker_Default;
         }
+        finally
+        {
+            _connecting = false;
+        }
+
+        SelectTracker = IsValidDeviceSelected ?
+            Resources.Firmware_SelectTracker_Connected :
+            Resources.Firmware_SelectTracker_NoResponse;
+        await Task.Delay(3000);
+        SelectTracker = Resources.Firmware_SelectTracker_Default;
     }
 
     // Plucked from SerialCameraCaptureFactory.cs
@@ -230,44 +225,46 @@ public partial class FirmwareViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task RefreshSerialPorts()
     {
+        if (_connecting || IsFlashing) return;
+        IsValidDeviceSelected = false;
         AvailableSerialPorts.Clear();
-        // all sessions should be disposed before querying
-        foreach (var s in _firmwareSessions)
+        StartButtonAnimation(Resources.Firmware_RefreshDevices_Refreshing, nameof(OnRefreshDevicesButton));
+        try
         {
-            s.Value.Dispose();
-        }
+            await ReleaseSessionsAsync();
+            if (_disposed) return;
 
-        _firmwareSessions.Clear();
-
-        await Task.Run(async () =>
-        {
-            StartButtonAnimation(Resources.Firmware_RefreshDevices_Refreshing, nameof(OnRefreshDevicesButton));
-
-            var candidates = await _firmwareSessionFactory.TryOpenAllSessionsAsync();
-            TrackerComboBox = string.Format(Resources.Firmware_RefreshDevices_Found, candidates.Count());
-
-            foreach (var mappings in candidates)
+            var candidates = await Task.Run(_firmwareSessionFactory.TryOpenAllSessionsAsync);
+            if (_disposed)
             {
-                await Dispatcher.UIThread.InvokeAsync(() => AvailableSerialPorts.Add(mappings.Port));
-                _firmwareSessions.Add(mappings.Port, mappings.Session);
+                foreach (var mapping in candidates) mapping.Session.Dispose();
+                return;
             }
 
+            // The page owns these sessions. Only change its collections on the UI thread.
+            TrackerComboBox = string.Format(Resources.Firmware_RefreshDevices_Found, candidates.Count);
+            foreach (var mappings in candidates)
+            {
+                _firmwareSessions.Add(mappings.Port, mappings.Session);
+                AvailableSerialPorts.Add(mappings.Port);
+            }
+        }
+        finally
+        {
             StopButtonAnimation(nameof(OnRefreshDevicesButton));
-            await Dispatcher.UIThread.InvokeAsync(() =>
-                OnRefreshDevicesButton = Resources.Firmware_RefreshDevices_Default);
-        });
+            OnRefreshDevicesButton = Resources.Firmware_RefreshDevices_Default;
+        }
     }
 
     [RelayCommand]
     private async Task RefreshWifiNetworks()
     {
+        if (SelectedSerialPort is not { } port || !_firmwareSessions.TryGetValue(port, out var session)) return;
         AvailableWifiNetworks.Clear();
 
         StartButtonAnimation(Resources.Firmware_WifiScanButton_Scanning, nameof(WifiScanButton));
 
-        // By this point we should have a valid serial port, no need to do any error wrapping here
-        var response = await _firmwareSessions[SelectedSerialPort!]
-            .SendCommandAsync(new FirmwareRequests.ScanWifiRequest(), TimeSpan.FromSeconds(30));
+        var response = await session.SendCommandAsync(new FirmwareRequests.ScanWifiRequest(), TimeSpan.FromSeconds(30));
         if (!response.IsSuccess)
         {
             StopButtonAnimation(nameof(WifiScanButton));
@@ -276,10 +273,10 @@ public partial class FirmwareViewModel : ViewModelBase, IDisposable
         }
 
         var networks = response.Value!.Networks;
-        foreach (var port in networks.OrderByDescending(network => network.Rssi).Select(network => network.Ssid)
+        foreach (var ssid in networks.OrderByDescending(network => network.Rssi).Select(network => network.Ssid)
                      .Where(ssid => !string.IsNullOrEmpty(ssid)))
         {
-            AvailableWifiNetworks.Add(port);
+            AvailableWifiNetworks.Add(ssid);
         }
 
         StopButtonAnimation(nameof(WifiScanButton));
@@ -331,46 +328,31 @@ public partial class FirmwareViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task FlashFirmware()
     {
-        if (_firmwareSessions.TryGetValue(SelectedSerialPort!, out var value))
-        {
-            if (value == null) return;
-
-            // True, this is a multimodal device that needs to be released prior to flashing
-            await TrySendCommandAsync(new FirmwareRequests.SetPausedRequest(false), TimeSpan.FromSeconds(5));
-            value.Dispose();
-        }
-        else if (!_firmwareService.FindAvailableSerialPorts().Contains(SelectedSerialPort))
-        {
-            // If we don't have a multimodal device, this is most likely a legacy device we're upgrading. No need to release!
-            // However, we need to make sure the user's input is an actual valid serial port
-            return;
-        }
-
-        // Check if the user has selected custom firmware for upload
+        var port = SelectedSerialPort;
+        if (string.IsNullOrEmpty(port) || SelectedFirmwareIndex < 0 ||
+            RefreshSerialPortsCommand.IsRunning || _connecting) return;
         var candidateFirmwarePath = Path.Combine(_bundledFirmwarePath, AvailableFirmwareTypes[SelectedFirmwareIndex]);
-        if (File.Exists(candidateFirmwarePath))
+        var firmware = File.Exists(candidateFirmwarePath) ? candidateFirmwarePath : CustomFirmwarePath;
+        if (string.IsNullOrEmpty(firmware)) return;
+        if (!_firmwareSessions.Remove(port, out var session) &&
+            !_firmwareService.FindAvailableSerialPorts().Contains(port)) return;
+
+        IsFlashing = true;
+        IsValidDeviceSelected = false;
+        try
         {
-            // Combobox selection
-            IsFlashing = true;
-            await _firmwareService.UploadFirmwareAsync(SelectedSerialPort!, candidateFirmwarePath);
+            if (session != null) await ReleaseSessionAsync(session);
+            if (_disposed) return;
+            await _firmwareService.UploadFirmwareAsync(port, firmware);
         }
-        else if (!string.IsNullOrEmpty(CustomFirmwarePath))
+        finally
         {
-            // Else, pass in the absolute path
-            IsFlashing = true;
-            await _firmwareService.UploadFirmwareAsync(SelectedSerialPort!, CustomFirmwarePath);
-        }
-        else
-        {
-            return;
+            IsFlashing = false;
         }
 
-        IsFlashing = false;
-
+        if (_disposed) return;
         IsFinished = true;
-        // No need to check if this is a valid Babble tracker - treat it like a normal device
-        _firmwareSessions[SelectedSerialPort!] =
-            _firmwareService.StartSession(CommandSenderType.Serial, SelectedSerialPort!);
+        // The board may re-enumerate on a different port after reboot. Reopen on selection.
         await Task.Delay(5000);
         IsFinished = false;
     }
@@ -403,18 +385,40 @@ public partial class FirmwareViewModel : ViewModelBase, IDisposable
         return await Task.FromResult(FirmwareResponse<JsonDocument>.Failure("Error while sending command."));
     }
 
+    private Task ReleaseSessionsAsync()
+    {
+        var releases = _firmwareSessions.Values.Select(ReleaseSessionAsync).ToArray();
+        _firmwareSessions.Clear();
+        return Task.WhenAll(releases);
+    }
+
+    private async Task ReleaseSessionAsync(IFirmwareSession session)
+    {
+        using (session)
+        {
+            // Pause is a V1-only command. Discovery also opens V2 and unselected ports.
+            if (!_paused.Remove(session)) return;
+            try
+            {
+                await session.SendCommandAsync(new FirmwareRequests.SetPausedRequest(false),
+                    TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not resume the legacy tracker before closing its port");
+            }
+        }
+    }
+
     public void Dispose()
     {
+        _disposed = true;
         // Stop all button animations
         foreach (var propertyName in _animationCancellationTokens.Keys.ToList())
         {
             StopButtonAnimation(propertyName);
         }
 
-        foreach (var sessions in _firmwareSessions.Values)
-        {
-            if (sessions != null)
-                sessions.SendCommand(new FirmwareRequests.SetPausedRequest(false), TimeSpan.FromSeconds(5));
-        }
+        _ = ReleaseSessionsAsync();
     }
 }
