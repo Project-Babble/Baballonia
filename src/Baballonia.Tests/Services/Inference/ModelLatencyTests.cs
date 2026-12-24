@@ -24,14 +24,16 @@ public class ModelLatencyTests
 
         // Include runtime transfers and reading the result, exclude image processing,
         // synthetic input generation, filtering, OSC delivery and assertions.
-        const int warmups = 20, samples = 200;
+        const int warmups = 30, samples = 600;
         double[] times = new double[samples];
         var random = new Random(934);
         var frames = Enumerable.Range(0, 8).Select(_ =>
             Enumerable.Range(0, runner.InputTensor.Buffer.Length).Select(_ => random.NextSingle()).ToArray()).ToArray();
         float[][] reference = new float[frames.Length][];
+        ProcessCost cost = default;
         for (var i = 0; i < warmups + samples; i++)
         {
+            if (i == warmups) cost = ProcessCost.Snapshot();
             var index = i % frames.Length;
             frames[index].CopyTo(runner.InputTensor.Buffer.Span);
             var start = Stopwatch.GetTimestamp();
@@ -47,10 +49,11 @@ public class ModelLatencyTests
                 Assert.AreEqual(reference[index][j], result[j], 1e-5f);
             }
         }
+        cost.Report(samples);
         Assert.IsTrue(reference.Skip(1).Any(values => !values.SequenceEqual(reference[0])),
             "The model returned the same output for every input.");
         Array.Sort(times);
         Console.WriteLine($"{file} {runner.ExecutionProvider} setup including warm-up {setup.Elapsed.TotalMilliseconds:F1} ms");
-        Console.WriteLine($"Run only ({samples} samples) p50 {times[99]:F3} ms, p95 {times[189]:F3} ms, p99 {times[197]:F3} ms");
+        Console.WriteLine($"Run only ({samples} samples) p50 {times[samples / 2 - 1]:F3} ms, p95 {times[samples * 95 / 100 - 1]:F3} ms, p99 {times[samples * 99 / 100 - 1]:F3} ms");
     }
 }

@@ -123,15 +123,17 @@ public class FrameToOscLatencyTests
         {
             // One frame in flight keeps UDP packets attributable to their input frame. Time
             // starts at SDK publication, excluding sensor exposure, decoding and frame synthesis.
-            const int warmups = 12, samples = 100;
+            const int warmups = 30, samples = 400;
             double[] first = new double[samples], complete = new double[samples];
             var packets = Enumerable.Range(0, Utils.FaceRawExpressions).Select(_ => new byte[256]).ToArray();
             var sizes = new int[packets.Length];
             var pixels = new byte[480 * 640 * 3];
             new Random(42).NextBytes(pixels);
             using var background = Mat.FromPixelData(480, 640, MatType.CV_8UC3, pixels);
+            ProcessCost cost = default;
             for (int i = -warmups; i < samples; i++)
             {
+                if (i == 0) cost = ProcessCost.Snapshot();
                 var frame = background.Clone();
                 Cv2.Ellipse(frame, new OpenCvSharp.Point(320, 240), new OpenCvSharp.Size(100, 24 + i % 20),
                     0, 0, 360, new Scalar(35, 35, 90), -1);
@@ -150,6 +152,7 @@ public class FrameToOscLatencyTests
                 CheckFrame(packets, sizes);
             }
             Console.WriteLine($"SDK to loopback OSC, {runner.ExecutionProvider} face ONNX, 640x480 BGR, {samples} frames after {warmups} warmups");
+            cost.Report(samples);
             Report("First channel", first);
             Report("All channels", complete);
         }

@@ -91,12 +91,14 @@ Baballonia supports many kinds of hardware for eye and face tracking:
 - `Baballonia.Android`
 3. Run ``dotnet build`` inside the ``src/Baballonia.Desktop`` directory, or build with your IDE
 
-#### Measuring tracking latency
+#### Measuring tracking latency and CPU cost
 
 From the repository root, run `dotnet test src/Baballonia.Tests -c Release --filter FullyQualifiedName~FrameToOscLatencyTests --logger "console;verbosity=detailed"`.
 The test sends synthetic 640×480 frames through the capture SDK, face model, filter and OSC sender. It measures the first packet and all 45 channels on localhost after warm-up. The timings exclude sensor exposure, camera transport, decoding and avatar rendering.
 
-For the eye and face models alone, replace the filter with `FullyQualifiedName~ModelLatencyTests`. This measures 200 calls per model, including tensor transfers and reading the output. Both benchmarks use CPU by default. Set `BABALLONIA_BENCH_GPU=1` to request acceleration and check the reported provider in the test output.
+For the eye and face models alone, replace the filter with `FullyQualifiedName~ModelLatencyTests`. This measures 600 calls per model, including tensor transfers and reading the output. Both benchmarks use CPU by default. Set `BABALLONIA_BENCH_GPU=1` to request acceleration and check the reported provider in the test output.
+
+Both tests report process CPU milliseconds and managed bytes allocated per sample after warm-up. CPU time sums work across threads and can exceed elapsed latency. It includes the test harness, including synthetic frame generation and packet checks in the 400-frame OSC test. Run the tests in isolation on the same machine and compare repeated runs. They do not measure GPU time, native memory, camera hardware, UI rendering or whole-app CPU utilization.
 
 #### Publishing
 
