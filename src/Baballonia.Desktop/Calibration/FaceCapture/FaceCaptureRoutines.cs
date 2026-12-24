@@ -32,7 +32,7 @@ public readonly record struct EyeHeaderLabels(
     float Widen = 0,
     float Squint = 0)
 {
-    public static readonly EyeHeaderLabels Neutral = new();
+    public static readonly EyeHeaderLabels Neutral = new(Lid: 1);
 }
 
 /// <param name="Log">Stable id; matches the Python tool's _expressions.bin names, and is the overlay routine name suffix.</param>

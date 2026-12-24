@@ -139,16 +139,16 @@ public sealed class FaceCaptureSession(
     {
         lock (_segmentLock)
         {
-            CloseOpenSegment();
+            var firstFrame = recorder.SetLabel(label);
+            CloseOpenSegment(firstFrame);
             _openSegment = new FaceCaptureSegmentRecord
             {
                 Name = name,
                 Step = label.StepNumber,
                 Phase = label.Phase.ToString(),
                 StartMs = NowMs(),
-                FirstFrame = recorder.FrameCount
+                FirstFrame = firstFrame
             };
-            recorder.SetLabel(label);
         }
     }
 
@@ -156,16 +156,15 @@ public sealed class FaceCaptureSession(
     {
         lock (_segmentLock)
         {
-            recorder.SetLabel(null);
-            CloseOpenSegment();
+            CloseOpenSegment(recorder.SetLabel(null));
         }
     }
 
-    private void CloseOpenSegment()
+    private void CloseOpenSegment(int endFrame)
     {
         if (_openSegment == null) return;
         _openSegment.EndMs = NowMs();
-        _openSegment.FrameCount = recorder.FrameCount - _openSegment.FirstFrame;
+        _openSegment.FrameCount = endFrame - _openSegment.FirstFrame;
         _segments.Add(_openSegment);
         _openSegment = null;
     }

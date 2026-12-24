@@ -74,12 +74,22 @@ public sealed class FaceCaptureRecorder(
 {
     private const int JpegQuality = 85;
 
-    private readonly Channel<Frame> _frames = Channel.CreateUnbounded<Frame>(
-        new UnboundedChannelOptions { SingleReader = true });
+    private sealed record PendingFrame(CaptureFrameHeader Header, Mat Left, Mat Right) : IDisposable
+    {
+        public void Dispose()
+        {
+            Left.Dispose();
+            Right.Dispose();
+        }
+    }
+
+    // TryWrite rejects new pairs when the encoder falls behind. Never block the tracking loop.
+    private readonly Channel<PendingFrame> _frames = Channel.CreateBounded<PendingFrame>(
+        new BoundedChannelOptions(8) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
 
     private readonly object _pendingLock = new();
     private FaceCaptureLabel? _label;
-    private byte[]? _pendingRawJpeg;
+    private Mat? _pendingRaw;
     private ulong _pendingRawTimestamp;
     private Task? _writerTask;
     private int _frameCount;
@@ -90,7 +100,17 @@ public sealed class FaceCaptureRecorder(
     /// <summary>Frames accepted so far (labelled frames only).</summary>
     public int FrameCount => Volatile.Read(ref _frameCount);
 
-    public void SetLabel(FaceCaptureLabel? label) => Volatile.Write(ref _label, label);
+    /// <summary>Switch labels and return the first frame index for the new segment atomically.</summary>
+    public int SetLabel(FaceCaptureLabel? label)
+    {
+        lock (_pendingLock)
+        {
+            _pendingRaw?.Dispose();
+            _pendingRaw = null;
+            _label = label;
+            return _frameCount;
+        }
+    }
 
     public void Start()
     {
@@ -170,103 +190,98 @@ public sealed class FaceCaptureRecorder(
 
     private async Task WriteLoopAsync(FileStream stream)
     {
-        await using (stream)
+        try
         {
-            await foreach (var frame in _frames.Reader.ReadAllAsync())
-                CaptureBin.IO.CaptureBin.WriteFrame(stream, frame);
+            await using (stream)
+            {
+                await foreach (var pair in _frames.Reader.ReadAllAsync())
+                {
+                    using (pair)
+                    {
+                        CaptureBin.IO.CaptureBin.WriteFrame(stream, new Frame
+                        {
+                            Header = pair.Header,
+                            LeftJpeg = Encode(pair.Left),
+                            RightJpeg = Encode(pair.Right)
+                        });
+                    }
+                }
+            }
+        }
+        finally
+        {
+            // An encoder or disk error can leave owned images waiting in the channel.
+            _frames.Writer.TryComplete();
+            while (_frames.Reader.TryRead(out var pair)) pair.Dispose();
         }
     }
 
-    // The face pipeline publishes the raw frame and then its transformed version synchronously
-    // on the same thread, and disposes the Mats right after, so both are encoded in the callbacks.
+    // The pipeline owns the input Mats. Snapshot them before returning from the callbacks.
     private void OnRawFaceFrame(FacePipelineEvents.NewFrameEvent e)
     {
-        if (Volatile.Read(ref _label) == null || e.image == null || e.image.Empty())
-            return;
-
-        var jpeg = Encode(e.image);
         lock (_pendingLock)
         {
-            _pendingRawJpeg = jpeg;
+            _pendingRaw?.Dispose();
+            _pendingRaw = null;
+            if (_label == null || e.image == null || e.image.Empty()) return;
             _pendingRawTimestamp = NowMs();
+            _pendingRaw = e.image.Clone();
         }
     }
 
     private void OnTransformedFaceFrame(FacePipelineEvents.NewTransformedFrameEvent e)
     {
-        var label = Volatile.Read(ref _label);
-        if (label == null || e.image == null || e.image.Empty())
-            return;
-
-        byte[]? raw;
-        ulong rawTimestamp;
         lock (_pendingLock)
         {
-            raw = _pendingRawJpeg;
-            rawTimestamp = _pendingRawTimestamp;
-            _pendingRawJpeg = null;
+            if (_label == null || _pendingRaw == null || e.image == null || e.image.Empty()) return;
+            var transformed = e.image.Clone();
+            var raw = _pendingRaw;
+            _pendingRaw = null;
+            Enqueue(_label, raw, _pendingRawTimestamp, transformed, NowMs());
         }
-
-        if (raw == null)
-            return;
-
-        Enqueue(label, raw, rawTimestamp, Encode(e.image), NowMs());
     }
 
     private void OnEyeFrame(EyePipelineEvents.NewTransformedFrameEvent e)
     {
-        var label = Volatile.Read(ref _label);
-        if (label == null || e.image == null || e.image.Empty())
-            return;
-
-        var images = e.image.Split();
-        try
+        lock (_pendingLock)
         {
-            if (images.Length < 2)
-                return;
-
-            // Same channel order as the eye calibration steps: [1] is the left eye
+            if (_label == null || e.image == null || e.image.Empty() || e.image.Channels() != 2) return;
             var time = NowMs();
-            Enqueue(label, Encode(images[1]), time, Encode(images[0]), time);
-        }
-        finally
-        {
-            foreach (var image in images)
-                image.Dispose();
+            // Split creates independent Mats. Eye calibration stores channel 1 as the left eye.
+            var images = e.image.Split();
+            Enqueue(_label, images[1], time, images[0], time);
         }
     }
 
-    private void Enqueue(FaceCaptureLabel label, byte[] left, ulong leftTimestamp, byte[] right, ulong rightTimestamp)
+    private void Enqueue(FaceCaptureLabel label, Mat left, ulong leftTimestamp, Mat right, ulong rightTimestamp)
     {
         var eye = label.EyeLabels;
-        var frame = new Frame
+        var header = new CaptureFrameHeader
         {
-            Header = new CaptureFrameHeader
-            {
-                RoutineLeftLid = eye?.Lid ?? 0,
-                RoutineRightLid = eye?.Lid ?? 0,
-                RoutineBrowRaise = eye?.BrowRaise ?? 0,
-                RoutineBrowAngry = eye?.BrowAngry ?? 0,
-                RoutineWiden = eye?.Widen ?? 0,
-                RoutineSquint = eye?.Squint ?? 0,
-                Timestamp = NowMs(),
-                TimestampLeft = leftTimestamp,
-                TimestampRight = rightTimestamp,
-                RoutineState = FaceCaptureFlags.Compose(label, source == FaceCaptureSource.EyeCameras),
-                JpegDataLeftLength = (uint)left.Length,
-                JpegDataRightLength = (uint)right.Length
-            },
-            LeftJpeg = left,
-            RightJpeg = right
+            RoutineLeftLid = eye?.Lid ?? 0,
+            RoutineRightLid = eye?.Lid ?? 0,
+            RoutineBrowRaise = eye?.BrowRaise ?? 0,
+            RoutineBrowAngry = eye?.BrowAngry ?? 0,
+            RoutineWiden = eye?.Widen ?? 0,
+            RoutineSquint = eye?.Squint ?? 0,
+            Timestamp = NowMs(),
+            TimestampLeft = leftTimestamp,
+            TimestampRight = rightTimestamp,
+            RoutineState = FaceCaptureFlags.Compose(label, source == FaceCaptureSource.EyeCameras)
         };
 
-        if (_frames.Writer.TryWrite(frame))
+        var pair = new PendingFrame(header, left, right);
+        if (_frames.Writer.TryWrite(pair))
             Interlocked.Increment(ref _frameCount);
+        else
+            pair.Dispose();
     }
 
     private static byte[] Encode(Mat image)
     {
         Cv2.ImEncode(".jpg", image, out var buf, [(int)ImwriteFlags.JpegQuality, JpegQuality]);
+        if (buf.Length == 0)
+            throw new InvalidDataException("Could not encode guided capture frame.");
         return buf;
     }
 
