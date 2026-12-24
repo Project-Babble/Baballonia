@@ -8,7 +8,7 @@ public class OneEuroFilter : IFilter
     private readonly float _minCutoff;
     private readonly float _beta;
     private readonly float[] _previousDerivative;
-    private float[] _previous;
+    private readonly float[] _previous;
     private long _lastTimestamp;
 
     public OneEuroFilter(float[] x0, float minCutoff = 1.0f, float beta = 0.0f)
@@ -20,7 +20,13 @@ public class OneEuroFilter : IFilter
         _lastTimestamp = Stopwatch.GetTimestamp();
     }
 
-    public float[] Filter(float[] x)
+    public float[] Filter(float[] x) => FilterCore(x, owned: false);
+
+    // The default runner hands off a fresh array each frame. Reuse it for the
+    // published result and keep the history private to the filter.
+    internal float[] FilterOwned(float[] x) => FilterCore(x, owned: true);
+
+    private float[] FilterCore(float[] x, bool owned)
     {
         if (x.Length != _previous.Length)
             throw new ArgumentException($"Input shape does not match initial shape. Expected: {_previous.Length}, got: {x.Length}");
@@ -30,14 +36,13 @@ public class OneEuroFilter : IFilter
         _lastTimestamp = now;
         if (elapsed == 0)
         {
-            _previous = (float[])x.Clone();
+            x.CopyTo(_previous, 0);
             return x;
         }
 
-        // The derivative cutoff is 1 Hz for every channel. Only the output array
-        // escapes this call, and consumers may still be using the previous one.
+        // The derivative cutoff is 1 Hz for every channel.
         float derivativeAlpha = SmoothingFactor(elapsed, 1f);
-        var output = new float[x.Length];
+        var output = owned ? x : new float[x.Length];
         for (int i = 0; i < x.Length; i++)
         {
             float previous = _previous[i];
@@ -47,10 +52,9 @@ public class OneEuroFilter : IFilter
 
             float cutoff = _minCutoff + _beta * MathF.Abs(smoothed);
             float alpha = SmoothingFactor(elapsed, cutoff);
-            output[i] = alpha * x[i] + (1 - alpha) * previous;
+            _previous[i] = output[i] = alpha * x[i] + (1 - alpha) * previous;
         }
 
-        _previous = output;
         return output;
     }
 

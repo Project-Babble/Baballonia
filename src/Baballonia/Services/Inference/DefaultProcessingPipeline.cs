@@ -1,5 +1,6 @@
 ﻿using Baballonia.Contracts;
 using Baballonia.Services.Inference.Enums;
+using Baballonia.Services.Inference.Filters;
 using System;
 using System.Threading;
 
@@ -51,7 +52,11 @@ public class DefaultProcessingPipeline : IProcessingPipeline, IDisposable
     protected float[]? RunInference()
     {
         var result = InferenceService?.Run();
-        return result != null && Filter != null ? Filter.Filter(result) : result;
+        if (result == null || Filter == null) return result;
+        // Only the default runner guarantees exclusive ownership of each snapshot.
+        return InferenceService is DefaultInferenceRunner && Filter is OneEuroFilter filter
+            ? filter.FilterOwned(result)
+            : Filter.Filter(result);
     }
 
     public virtual void Dispose()

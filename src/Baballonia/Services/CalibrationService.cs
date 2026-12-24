@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -12,84 +13,28 @@ public class CalibrationService : ICalibrationService, IDisposable
 {
     private const float AutoCalSeed = 0.5f;
 
-    // Expression parameter names
-    private readonly Dictionary<string, string> _eyeExpressionMap = new()
-    {
-        { "LeftEyeX", "/LeftEyeX" },
-        { "LeftEyeY", "/LeftEyeY" },
-        { "RightEyeX", "/RightEyeX" },
-        { "RightEyeY", "/RightEyeY" },
-    };
-
-    private readonly Dictionary<string, string> _faceExpressionMap = new()
-    {
-        { "LeftEyeLid", "/LeftEyeLid" },
-        { "LeftEyeWiden", "/LeftEyeWiden" },
-        // { "LeftEyeLower", "/LeftEyeLower" },
-        { "LeftEyeBrow", "/LeftEyeBrow" },
-        { "RightEyeX", "/RightEyeX" },
-        { "RightEyeY", "/RightEyeY" },
-        { "RightEyeLid", "/RightEyeLid" },
-        { "RightEyeWiden", "/RightEyeWiden" },
-        // { "RightEyeLower", "/RightEyeLower" },
-        { "RightEyeBrow", "/RightEyeBrow" },
-        { "CheekPuffLeft", "/cheekPuffLeft" },
-        { "CheekPuffRight", "/cheekPuffRight" },
-        { "CheekSuckLeft", "/cheekSuckLeft" },
-        { "CheekSuckRight", "/cheekSuckRight" },
-        { "JawOpen", "/jawOpen" },
-        { "JawForward", "/jawForward" },
-        { "JawLeft", "/jawLeft" },
-        { "JawRight", "/jawRight" },
-        { "NoseSneerLeft", "/noseSneerLeft" },
-        { "NoseSneerRight", "/noseSneerRight" },
-        { "MouthFunnel", "/mouthFunnel" },
-        { "MouthPucker", "/mouthPucker" },
-        { "MouthLeft", "/mouthLeft" },
-        { "MouthRight", "/mouthRight" },
-        { "MouthRollUpper", "/mouthRollUpper" },
-        { "MouthRollLower", "/mouthRollLower" },
-        { "MouthShrugUpper", "/mouthShrugUpper" },
-        { "MouthShrugLower", "/mouthShrugLower" },
-        { "MouthClose", "/mouthClose" },
-        { "MouthSmileLeft", "/mouthSmileLeft" },
-        { "MouthSmileRight", "/mouthSmileRight" },
-        { "MouthFrownLeft", "/mouthFrownLeft" },
-        { "MouthFrownRight", "/mouthFrownRight" },
-        { "MouthDimpleLeft", "/mouthDimpleLeft" },
-        { "MouthDimpleRight", "/mouthDimpleRight" },
-        { "MouthUpperUpLeft", "/mouthUpperUpLeft" },
-        { "MouthUpperUpRight", "/mouthUpperUpRight" },
-        { "MouthLowerDownLeft", "/mouthLowerDownLeft" },
-        { "MouthLowerDownRight", "/mouthLowerDownRight" },
-        { "MouthPressLeft", "/mouthPressLeft" },
-        { "MouthPressRight", "/mouthPressRight" },
-        { "MouthStretchLeft", "/mouthStretchLeft" },
-        { "MouthStretchRight", "/mouthStretchRight" },
-        { "TongueOut", "/tongueOut" },
-        { "TongueUp", "/tongueUp" },
-        { "TongueDown", "/tongueDown" },
-        { "TongueLeft", "/tongueLeft" },
-        { "TongueRight", "/tongueRight" },
-        { "TongueRoll", "/tongueRoll" },
-        { "TongueBendDown", "/tongueBendDown" },
-        { "TongueCurlUp", "/tongueCurlUp" },
-        { "TongueSquish", "/tongueSquish" },
-        { "TongueFlat", "/tongueFlat" },
-        { "TongueTwistLeft", "/tongueTwistLeft" },
-        { "TongueTwistRight", "/tongueTwistRight" }
-    };
-
+    // First come the face channels in model order. The remaining settings
+    // include the eye controls persisted by older versions of the app.
     private static readonly string[] FaceExpressionNames = ParameterSenderService.FaceExpressionMap.Keys.ToArray();
-
-    // Eye lid expression names and their indices in the eye output array
-    private static readonly (string Name, int Index)[] EyeLidExpressions =
+    private static readonly string[] ParameterNames =
     [
-        ("LeftEyeLid", 2),
-        ("RightEyeLid", 5)
+        .. FaceExpressionNames,
+        "LeftEyeX", "LeftEyeY", "LeftEyeLid", "LeftEyeWiden", "LeftEyeBrow",
+        "RightEyeX", "RightEyeY", "RightEyeLid", "RightEyeWiden", "RightEyeBrow"
     ];
 
-    private readonly ConcurrentDictionary<string, CalibrationParameter> _expressionSettings = new();
+    private static readonly FrozenDictionary<string, int> ParameterIndices = ParameterNames.Index()
+        .ToFrozenDictionary(pair => pair.Item, pair => pair.Index, StringComparer.Ordinal);
+
+    private static readonly (int Parameter, int Sample)[] EyeLidExpressions =
+    [
+        (ParameterIndices["LeftEyeLid"], 2),
+        (ParameterIndices["RightEyeLid"], 5)
+    ];
+
+    // Writers serialize under _updateGate. Publish complete bounds atomically to
+    // readers on the OSC and UI threads, without hashing names for every sample.
+    private readonly CalibrationParameter[] _expressionSettings = new CalibrationParameter[ParameterNames.Length];
 
     private readonly ILocalSettingsService _localSettingsService;
     private readonly ProcessingLoopService? _processingLoopService;
@@ -149,14 +94,14 @@ public class CalibrationService : ICalibrationService, IDisposable
             if (expressions.FaceExpression is { } face)
             {
                 for (int i = 0; i < FaceExpressionNames.Length && i < face.Length; i++)
-                    changed |= ExpandRange(FaceExpressionNames[i], face[i]);
+                    changed |= ExpandRange(i, face[i]);
             }
 
             if (expressions.EyeExpression is { } eye)
             {
-                foreach (var (name, index) in EyeLidExpressions)
+                foreach (var (parameter, index) in EyeLidExpressions)
                     if (index < eye.Length)
-                        changed |= ExpandRange(name, eye[index]);
+                        changed |= ExpandRange(parameter, eye[index]);
             }
 
             // Keep JSON serialization off both inference threads. A steady stream of changes
@@ -169,15 +114,14 @@ public class CalibrationService : ICalibrationService, IDisposable
         }
     }
 
-    private bool ExpandRange(string name, float sample)
+    private bool ExpandRange(int index, float sample)
     {
-        if (!float.IsFinite(sample) || !_expressionSettings.TryGetValue(name, out var current) ||
-            (sample >= current.Lower && sample <= current.Upper))
+        var current = _expressionSettings[index];
+        if (!float.IsFinite(sample) || (sample >= current.Lower && sample <= current.Upper))
             return false;
 
-        // Readers in the OSC and UI paths may still hold the previous bounds.
-        _expressionSettings[name] = new CalibrationParameter(
-            Math.Min(sample, current.Lower), Math.Max(sample, current.Upper), current.Min, current.Max);
+        Volatile.Write(ref _expressionSettings[index], new CalibrationParameter(
+            Math.Min(sample, current.Lower), Math.Max(sample, current.Upper), current.Min, current.Max));
         return true;
     }
 
@@ -193,14 +137,15 @@ public class CalibrationService : ICalibrationService, IDisposable
         var name = expression[..^5];
         lock (_updateGate)
         {
-            if (_disposed || !_expressionSettings.TryGetValue(name, out var current))
+            if (_disposed || !ParameterIndices.TryGetValue(name, out var index))
                 return;
 
+            var current = _expressionSettings[index];
             if ((isUpper ? current.Upper : current.Lower) == value)
                 return;
 
-            _expressionSettings[name] = new CalibrationParameter(
-                isUpper ? current.Lower : value, isUpper ? value : current.Upper, current.Min, current.Max);
+            Volatile.Write(ref _expressionSettings[index], new CalibrationParameter(
+                isUpper ? current.Lower : value, isUpper ? value : current.Upper, current.Min, current.Max));
             _dirty = true;
         }
         FlushPendingSettings();
@@ -208,8 +153,8 @@ public class CalibrationService : ICalibrationService, IDisposable
 
     public CalibrationParameter GetExpressionSettings(string parameterName)
     {
-        return _expressionSettings.TryGetValue(parameterName, out var settings) ?
-            settings :
+        return ParameterIndices.TryGetValue(parameterName, out var index) ?
+            Volatile.Read(ref _expressionSettings[index]) :
             new CalibrationParameter();
     }
 
@@ -220,11 +165,10 @@ public class CalibrationService : ICalibrationService, IDisposable
         var isUpper = expression.EndsWith("Upper");
         var parameterName = expression[..^5]; // Remove "Upper"/"Lower", both 5 letters in size :3
 
-        _expressionSettings.TryGetValue(parameterName, out var currentSettings);
-
-        if (currentSettings == null)
+        if (!ParameterIndices.TryGetValue(parameterName, out var index))
             return 0;
 
+        var currentSettings = Volatile.Read(ref _expressionSettings[index]);
         return isUpper ? currentSettings.Upper : currentSettings.Lower;
     }
 
@@ -240,7 +184,9 @@ public class CalibrationService : ICalibrationService, IDisposable
 
                 _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
                 _dirty = false;
-                snapshot = new Dictionary<string, CalibrationParameter>(_expressionSettings);
+                snapshot = new Dictionary<string, CalibrationParameter>(ParameterNames.Length);
+                for (int i = 0; i < ParameterNames.Length; i++)
+                    snapshot.Add(ParameterNames[i], _expressionSettings[i]);
             }
             _localSettingsService.SaveSetting("CalibrationParams", snapshot);
         }
@@ -249,33 +195,15 @@ public class CalibrationService : ICalibrationService, IDisposable
     private void Load()
     {
         var parameters = _localSettingsService.ReadSetting<ConcurrentDictionary<string, CalibrationParameter>?>("CalibrationParams");
-        _expressionSettings.Clear();
-        if (parameters == null)
+        for (int i = 0; i < ParameterNames.Length; i++)
         {
-            foreach (var parameterName in _eyeExpressionMap)
-            {
-                _expressionSettings[parameterName.Key] = new CalibrationParameter(-1, 1f, -1f, 1f);
-            }
-
-            foreach (var parameterName in _faceExpressionMap)
-            {
-                _expressionSettings[parameterName.Key] = new CalibrationParameter(0, 1f, 0f, 1f);
-            }
-        }
-        else
-        {
-            var eyeParameterNames = _eyeExpressionMap.Keys;
-            foreach (var parameterName in eyeParameterNames)
-            {
-                var param = parameters.GetValueOrDefault(parameterName);
-                _expressionSettings[parameterName] = param ?? new CalibrationParameter(-1f, 1f, -1f, 1f);
-            }
-            var faceParameterNames = _faceExpressionMap.Keys;
-            foreach (var parameterName in faceParameterNames)
-            {
-                var param = parameters.GetValueOrDefault(parameterName);
-                _expressionSettings[parameterName] = param ?? new CalibrationParameter(0f, 1f, 0f, 1f);
-            }
+            var name = ParameterNames[i];
+            // Preserve the original defaults. The right axes were also in the
+            // old face map, so their effective default range was [0, 1].
+            _expressionSettings[i] = parameters?.GetValueOrDefault(name) ??
+                (name is "LeftEyeX" or "LeftEyeY"
+                    ? new CalibrationParameter(-1f, 1f, -1f, 1f)
+                    : new CalibrationParameter());
         }
     }
 
@@ -288,10 +216,11 @@ public class CalibrationService : ICalibrationService, IDisposable
         lock (_updateGate)
         {
             if (_disposed) return;
-            foreach (var (name, current) in _expressionSettings)
+            for (int i = 0; i < _expressionSettings.Length; i++)
             {
-                _expressionSettings[name] = new CalibrationParameter(
-                    lower ? current.Min : current.Lower, upper ? current.Max : current.Upper, current.Min, current.Max);
+                var current = _expressionSettings[i];
+                Volatile.Write(ref _expressionSettings[i], new CalibrationParameter(
+                    lower ? current.Min : current.Lower, upper ? current.Max : current.Upper, current.Min, current.Max));
             }
             _dirty = true;
         }
@@ -303,21 +232,21 @@ public class CalibrationService : ICalibrationService, IDisposable
         lock (_updateGate)
         {
             if (_disposed) return;
-            foreach (var name in FaceExpressionNames)
-                SeedRange(name);
+            for (int i = 0; i < FaceExpressionNames.Length; i++)
+                SeedRange(i);
 
-            foreach (var (name, _) in EyeLidExpressions)
-                SeedRange(name);
+            foreach (var (parameter, _) in EyeLidExpressions)
+                SeedRange(parameter);
             _dirty = true;
         }
         FlushPendingSettings();
         AutoCalibrationReset?.Invoke();
     }
 
-    private void SeedRange(string name)
+    private void SeedRange(int index)
     {
-        if (_expressionSettings.TryGetValue(name, out var current))
-            _expressionSettings[name] = new CalibrationParameter(AutoCalSeed, AutoCalSeed, current.Min, current.Max);
+        var current = _expressionSettings[index];
+        Volatile.Write(ref _expressionSettings[index], new CalibrationParameter(AutoCalSeed, AutoCalSeed, current.Min, current.Max));
     }
 
     public void Dispose()

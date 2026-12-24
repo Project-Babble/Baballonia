@@ -53,12 +53,16 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         if (useGpu)
             provider = ConfigurePlatformSpecificGpu(sessionOptions);
         else
+            sessionOptions.AppendExecutionProvider_CPU();
+
+        if (provider == "CPU" && RuntimeInformation.ProcessArchitecture == Architecture.X64)
         {
             // The small two-tower eye CNN runs faster on x64 without NCHWc layout
-            // conversions. Keep the full optimizer for the larger face network.
-            if (isEyeModel && RuntimeInformation.ProcessArchitecture == Architecture.X64)
+            // conversions. It also benefits more from the fourth thread than face.
+            if (isEyeModel)
                 sessionOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_EXTENDED;
-            sessionOptions.AppendExecutionProvider_CPU();
+            else if (Utils.IsSupportedDesktopOS)
+                sessionOptions.IntraOpNumThreads = Math.Min(3, sessionOptions.IntraOpNumThreads);
         }
 
         // Bind the same tensor memory for every frame. A runner belongs to one pipeline worker.
@@ -142,16 +146,16 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
 
         if (OperatingSystem.IsWindows())
         {
-            // DirectML uses a sequential graph and its own memory planning. Briefly
-            // spin for GPU completion to avoid waking the worker for each small readback.
+            // Let the CPU sleep during GPU work. Spinning here can consume a whole
+            // core per stream even though the model is running on the GPU.
             sessionOptions.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
             sessionOptions.EnableMemoryPattern = false;
-            sessionOptions.AddSessionConfigEntry("ep.dml.enable_cpu_sync_spinning", "1");
             // If DirectML is supported on the user's system, try using it first.
             // This has support for both AMD and Nvidia GPUs, and uses less memory in my testing
             try
             {
                 sessionOptions.AppendExecutionProvider_DML();
+                sessionOptions.IntraOpNumThreads = 1;
                 return "DirectML";
             }
             catch (Exception)
@@ -204,11 +208,6 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
 
     private static SessionOptions SetupSessionOptions(bool isEyeModel)
     {
-        // Random environment variable(s) to speed up webcam opening on the MSMF backend.
-        // https://github.com/opencv/opencv/issues/17687
-        Environment.SetEnvironmentVariable("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0");
-        Environment.SetEnvironmentVariable("OMP_NUM_THREADS", "1");
-
         // Setup inference backend
         var sessionOptions = new SessionOptions();
         // The eye export names its symbolic batch dimension "batch_size". The four

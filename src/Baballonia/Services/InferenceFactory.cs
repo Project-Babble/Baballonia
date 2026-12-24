@@ -25,7 +25,8 @@ public class InferenceFactory
         var inference = new DefaultInferenceRunner(_loggerFactory);
 
         inference.Setup(modelPath, useGpu, isEyeModel);
-        _logger.LogDebug("Loaded model {filename} with hash {ModelHash}", Path.GetFileName(modelPath), Utils.GenerateMD5(modelPath));
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Loaded model {filename} with hash {ModelHash}", Path.GetFileName(modelPath), Utils.GenerateMD5(modelPath));
 
         return inference;
     }

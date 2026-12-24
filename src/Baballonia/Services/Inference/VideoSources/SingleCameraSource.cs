@@ -55,11 +55,11 @@ public class SingleCameraSource : IVideoSource
             return null;
         }
 
-        CameraSize.Width = rawMat.Width;
-        CameraSize.Height = rawMat.Height;
+        CameraSize = rawMat.Size();
+        if (color == null) return rawMat;
 
         var grayscale = rawMat.Channels() == 1;
-        if (color == null || color == (grayscale ? ColorType.Gray8 : ColorType.Bgr24))
+        if (color == (grayscale ? ColorType.Gray8 : ColorType.Bgr24))
             return rawMat;
 
         using (rawMat)

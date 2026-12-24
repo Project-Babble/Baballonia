@@ -6,7 +6,6 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.IO;
 using System.Security.Cryptography;
-using System.Threading;
 using System.Threading.Tasks;
 
 namespace Baballonia.Services.Inference;
@@ -16,22 +15,22 @@ namespace Baballonia.Services.Inference;
 /// </summary>
 public class FacePipelineManager
 {
-    private readonly ILogger<FacePipelineManager> _logger;
     private readonly FaceProcessingPipeline _pipeline;
     private readonly ILocalSettingsService _localSettings;
     private readonly InferenceFactory _inferenceFactory;
+    private readonly PipelineModelLoader _model;
     private readonly SingleCameraSourceFactory _singleCameraSourceFactory;
 
     public FacePipelineManager(ILogger<FacePipelineManager> logger, FaceProcessingPipeline pipeline,
         ILocalSettingsService localSettings, InferenceFactory inferenceFactory,
         SingleCameraSourceFactory singleCameraSourceFactory)
     {
-        _logger = logger;
         _pipeline = pipeline;
         _localSettings = localSettings;
         _inferenceFactory = inferenceFactory;
         _singleCameraSourceFactory = singleCameraSourceFactory;
 
+        _model = new PipelineModelLoader(pipeline, CreateInference, logger);
         InitializePipeline();
     }
 
@@ -40,33 +39,14 @@ public class FacePipelineManager
         _pipeline.ImageConverter = new MatToFloatTensorConverter();
         _pipeline.ImageTransformer = new ImageTransformer();
 
-        _ = LoadInferenceAsync();
         LoadFilter();
     }
 
-    private int _modelVersion;
+    public Task LoadInferenceAsync() => _model.ReloadAsync();
 
-    public Task LoadInferenceAsync()
-    {
-        var version = Interlocked.Increment(ref _modelVersion);
-        return Task.Run(() => LoadInference(version));
-    }
+    internal Task ReloadIfStartedAsync() => _model.ReloadAsync(onlyIfStarted: true);
 
-    public void LoadInference() => LoadInference(Interlocked.Increment(ref _modelVersion));
-
-    private void LoadInference(int version)
-    {
-        // Loading ONNX can be expensive. Keep processing the previous model until the new one is ready.
-        IInferenceRunner? retired = CreateInference();
-        lock (_pipeline.SyncRoot)
-        {
-            if (!_pipeline.IsDisposed && version == Volatile.Read(ref _modelVersion))
-            {
-                (_pipeline.InferenceService, retired) = (retired, _pipeline.InferenceService);
-            }
-        }
-        (retired as IDisposable)?.Dispose();
-    }
+    public void LoadInference() => LoadInferenceAsync().GetAwaiter().GetResult();
 
     public DefaultInferenceRunner CreateInference()
     {
@@ -108,6 +88,7 @@ public class FacePipelineManager
             _cameraVersion++;
             previous = _pipeline.VideoSource;
             if (ReferenceEquals(previous, videoSource)) return;
+            if (videoSource != null) _ = _model.EnsureLoadedAsync();
             _pipeline.VideoSource = videoSource;
         }
         previous?.Dispose();
@@ -143,6 +124,7 @@ public class FacePipelineManager
         }
 
         previous?.Dispose();
+        _ = _model.EnsureLoadedAsync();
         var camera = string.IsNullOrEmpty(backend)
             ? await _singleCameraSourceFactory.CreateStart(address)
             : await _singleCameraSourceFactory.CreateStart(address, backend);

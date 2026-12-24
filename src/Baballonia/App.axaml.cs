@@ -54,6 +54,10 @@ public partial class App : Application
 
     public override void Initialize()
     {
+        // Camera opening no longer depends on a model being loaded first.
+        Environment.SetEnvironmentVariable("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0");
+        Environment.SetEnvironmentVariable("OMP_NUM_THREADS", "1");
+
         if (ConfigurePlatformServices == null)
             throw new ApplicationException("No platform services were provided provided");
 

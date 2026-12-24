@@ -33,6 +33,13 @@ public class GenericEventBus : IEventBus
     private readonly Dictionary<Type, List<Delegate>> _subscribers = new();
     private readonly object _lock = new();
 
+    // A subscription made after this check starts with the next frame.
+    internal bool HasSubscribers<T>()
+    {
+        lock (_lock)
+            return _subscribers.ContainsKey(typeof(T));
+    }
+
     public void Subscribe<T>(Action<T> callback)
     {
         lock (_lock)

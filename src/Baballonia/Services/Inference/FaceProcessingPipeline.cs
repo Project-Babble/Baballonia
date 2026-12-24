@@ -1,5 +1,6 @@
 ﻿using Baballonia.Services.events;
 using Baballonia.Services.Inference.Enums;
+using Baballonia.Services.Inference.VideoSources;
 
 namespace Baballonia.Services.Inference;
 
@@ -7,12 +8,20 @@ public class FaceProcessingPipeline(IFacePipelineEventBus facePipelineEventBus) 
 {
     public override float[]? RunUpdate()
     {
-        using var frame = VideoSource?.GetFrame(ColorType.Gray8);
+        // Without a raw-frame consumer, let the transformer crop before converting
+        // BGR to gray. Preserve the existing grayscale input for custom transformers
+        // and red-channel settings, which interpret a color input differently.
+        var cropFirst = VideoSource is SingleCameraSource &&
+            ImageTransformer is ImageTransformer { Transformation.UseRedChannel: false } &&
+            facePipelineEventBus is FacePipelineEventBus bus &&
+            !bus.HasSubscribers<FacePipelineEvents.NewFrameEvent>();
+        using var frame = VideoSource?.GetFrame(cropFirst ? null : ColorType.Gray8);
         if (frame == null)
             return null;
 
         // Event handlers borrow Mats synchronously and must copy anything they retain.
-        facePipelineEventBus.Publish(new FacePipelineEvents.NewFrameEvent(frame));
+        if (!cropFirst)
+            facePipelineEventBus.Publish(new FacePipelineEvents.NewFrameEvent(frame));
 
         using var transformed = ImageTransformer?.Apply(frame);
         if (transformed == null)

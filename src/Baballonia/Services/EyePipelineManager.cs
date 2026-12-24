@@ -7,7 +7,6 @@ using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
 using System.IO;
-using System.Threading;
 using System.Threading.Tasks;
 
 namespace Baballonia.Services;
@@ -21,6 +20,7 @@ public class EyePipelineManager
     private readonly EyeProcessingPipeline _pipeline;
     private readonly ILocalSettingsService _localSettings;
     private readonly InferenceFactory _inferenceFactory;
+    private readonly PipelineModelLoader _model;
     private readonly SingleCameraSourceFactory _singleCameraSourceFactory;
 
     private string? _currentLeftAddress;
@@ -36,6 +36,7 @@ public class EyePipelineManager
         _inferenceFactory = inferenceFactory;
         _singleCameraSourceFactory = singleCameraSourceFactory;
 
+        _model = new PipelineModelLoader(pipeline, CreateInference, logger);
         InitializePipeline();
     }
 
@@ -47,34 +48,15 @@ public class EyePipelineManager
         dualTransformer.RightTransformer.TargetSize = new Size(128, 128);
         _pipeline.ImageTransformer = dualTransformer;
 
-        _ = LoadInferenceAsync();
         LoadFilter();
         LoadEyeStabilization();
     }
 
-    private int _modelVersion;
+    public Task LoadInferenceAsync() => _model.ReloadAsync();
 
-    public Task LoadInferenceAsync()
-    {
-        var version = Interlocked.Increment(ref _modelVersion);
-        return Task.Run(() => LoadInference(version));
-    }
+    internal Task ReloadIfStartedAsync() => _model.ReloadAsync(onlyIfStarted: true);
 
-    public void LoadInference() => LoadInference(Interlocked.Increment(ref _modelVersion));
-
-    private void LoadInference(int version)
-    {
-        // Loading ONNX can be expensive. Keep processing the previous model until the new one is ready.
-        IInferenceRunner? retired = CreateInference();
-        lock (_pipeline.SyncRoot)
-        {
-            if (!_pipeline.IsDisposed && version == Volatile.Read(ref _modelVersion))
-            {
-                (_pipeline.InferenceService, retired) = (retired, _pipeline.InferenceService);
-            }
-        }
-        (retired as IDisposable)?.Dispose();
-    }
+    public void LoadInference() => LoadInferenceAsync().GetAwaiter().GetResult();
 
     private DefaultInferenceRunner CreateInference()
     {
@@ -193,6 +175,7 @@ public class EyePipelineManager
         }
 
         previous?.Dispose();
+        _ = _model.EnsureLoadedAsync();
         if (shared) return true;
 
         var camera = string.IsNullOrEmpty(backend)

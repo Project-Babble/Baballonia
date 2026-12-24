@@ -5,21 +5,21 @@ namespace Baballonia.Services.events;
 
 public class FacePipelineEvents
 {
-    public record NewFrameEvent(Mat image);
+    public readonly record struct NewFrameEvent(Mat image);
 
-    public record NewTransformedFrameEvent(Mat image);
+    public readonly record struct NewTransformedFrameEvent(Mat image);
 
-    public record NewFilteredResultEvent(float[] result);
+    public readonly record struct NewFilteredResultEvent(float[] result);
 
     public record ExceptionEvent(Exception exception);
 }
 public class EyePipelineEvents
 {
-    public record NewFrameEvent(Mat image);
+    public readonly record struct NewFrameEvent(Mat image);
 
-    public record NewTransformedFrameEvent(Mat image);
+    public readonly record struct NewTransformedFrameEvent(Mat image);
 
-    public record NewFilteredResultEvent(float[] result);
+    public readonly record struct NewFilteredResultEvent(float[] result);
 
     public record ExceptionEvent(Exception exception);
 }

@@ -10,10 +10,12 @@ using Microsoft.Extensions.Logging;
 using OscCore;
 using System;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Threading.Tasks;
 
 namespace Baballonia.ViewModels.SplitViewPane;
 
-public partial class AppSettingsViewModel : ViewModelBase
+public partial class AppSettingsViewModel : ViewModelBase, IDisposable
 {
     [ObservableProperty]
     [property: SavedSetting("AppSettings_RecalibrateAddress", "/avatar/parameters/etvr_recalibrate")]
@@ -98,6 +100,7 @@ public partial class AppSettingsViewModel : ViewModelBase
     private readonly IIdentityService _identityService;
     private readonly ILogger<AppSettingsViewModel> _logger;
     private readonly ILocalSettingsService _localSettingsService;
+    private readonly IThemeSelectorService _themeSelectorService;
     private readonly OpenVRService _openVrService;
     private readonly ICalibrationService _calibrationService;
 
@@ -115,6 +118,7 @@ public partial class AppSettingsViewModel : ViewModelBase
     {
         OscTarget = oscTarget;
         _localSettingsService = localSettingsService;
+        _themeSelectorService = themeSelectorService;
         _facePipelineManager = facePipelineManager;
         _eyePipelineManager = eyePipelineManager;
         _identityService = identityService;
@@ -135,27 +139,41 @@ public partial class AppSettingsViewModel : ViewModelBase
             _localSettingsService.SaveSetting("OSCOutPort", port);
         }
 
-        // Edge case: Update the OscPrefix Background color if and only if
-        // The theme changes and the previous input WAS valid (IE keep red)
-        themeSelectorService.ThemeChanged += variant =>
-        {
-            if (_isOscPrefixValid)
-                SetOscPrefixBackgroundColor(variant);
-        };
-
         OnboardingEnabled = Utils.IsSupportedDesktopOS;
 
-        PropertyChanged += (_, p) =>
+        _themeSelectorService.ThemeChanged += OnThemeChanged;
+        PropertyChanged += OnSettingsChanged;
+    }
+
+    public void Dispose()
+    {
+        _themeSelectorService.ThemeChanged -= OnThemeChanged;
+        PropertyChanged -= OnSettingsChanged;
+    }
+
+    private void OnThemeChanged(ThemeVariant variant)
+    {
+        // Keep the validation color for an invalid OSC prefix.
+        if (_isOscPrefixValid)
+            SetOscPrefixBackgroundColor(variant);
+    }
+
+    private void OnSettingsChanged(object? sender, PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName == nameof(OscPrefixBackgroundColor))
+            return;
+
+        _localSettingsService.Save(this);
+        // Unrelated settings should preserve each filter's tracking history.
+        if (args.PropertyName is nameof(OneEuroMinEnabled) or nameof(OneEuroMinFreqCutoff) or nameof(OneEuroSpeedCutoff))
         {
-            _localSettingsService.Save(this);
             _facePipelineManager.LoadFilter();
             _eyePipelineManager.LoadFilter();
-
-            if (p.PropertyName == nameof(StabilizeEyes))
-            {
-                _eyePipelineManager.LoadEyeStabilization();
-            }
-        };
+        }
+        else if (args.PropertyName == nameof(StabilizeEyes))
+        {
+            _eyePipelineManager.LoadEyeStabilization();
+        }
     }
 
     partial void OnLogLevelChanged(string value)
@@ -248,11 +266,8 @@ public partial class AppSettingsViewModel : ViewModelBase
         try
         {
             _localSettingsService.SaveSetting("AppSettings_UseGPU", value);
-            var loadFace = _eyePipelineManager.LoadInferenceAsync();
-            var loadEye = _facePipelineManager.LoadInferenceAsync();
-
-            await loadEye;
-            await loadFace;
+            await Task.WhenAll(_eyePipelineManager.ReloadIfStartedAsync(),
+                _facePipelineManager.ReloadIfStartedAsync());
         }
         catch (Exception e)
         {

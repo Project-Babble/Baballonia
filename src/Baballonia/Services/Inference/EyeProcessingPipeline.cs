@@ -24,22 +24,34 @@ public class EyeProcessingPipeline(IEyePipelineEventBus eyePipelineEventBus) : D
 
         eyePipelineEventBus.Publish(new EyePipelineEvents.NewFrameEvent(frame));
 
-        using var transformed = ImageTransformer?.Apply(frame);
-        if (transformed == null)
-            return null;
-
-        eyePipelineEventBus.Publish(new EyePipelineEvents.NewTransformedFrameEvent(transformed));
-
-        var planes = ImageTransformer is DualImageTransformer dual
-            ? _imageCollector.CollectPlanes(dual.LeftPlane, dual.RightPlane)
-            : _imageCollector.CollectPlanes(transformed);
+        OpenCvSharp.Mat[]? planes;
+        if (ImageTransformer is DualImageTransformer dual)
+        {
+            if (!dual.ApplyPlanes(frame)) return null;
+            // Inference consumes planar data. Only pack the pair for a visible
+            // preview or a recording/calibration subscriber.
+            if (eyePipelineEventBus is not EyePipelineEventBus bus ||
+                bus.HasSubscribers<EyePipelineEvents.NewTransformedFrameEvent>())
+            {
+                using var preview = dual.MergePlanes();
+                eyePipelineEventBus.Publish(new EyePipelineEvents.NewTransformedFrameEvent(preview));
+            }
+            planes = _imageCollector.CollectPlanes(dual.LeftPlane, dual.RightPlane);
+        }
+        else
+        {
+            using var transformed = ImageTransformer?.Apply(frame);
+            if (transformed == null) return null;
+            eyePipelineEventBus.Publish(new EyePipelineEvents.NewTransformedFrameEvent(transformed));
+            planes = _imageCollector.CollectPlanes(transformed);
+        }
         if (planes == null || InferenceService == null)
             return null;
 
         var tensor = InferenceService.GetInputTensor();
         if (ImageConverter is MatToFloatTensorConverter converter &&
             tensor.Dimensions.Length == 4 && tensor.Dimensions[1] == planes.Length &&
-            tensor.Dimensions[2] == transformed.Rows && tensor.Dimensions[3] == transformed.Cols)
+            tensor.Dimensions[2] == planes[0].Rows && tensor.Dimensions[3] == planes[0].Cols)
         {
             // Write NCHW directly, without packing the history into an interleaved image.
             converter.ConvertPlanes(planes, tensor);

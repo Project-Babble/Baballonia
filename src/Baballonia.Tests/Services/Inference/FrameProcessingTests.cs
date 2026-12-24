@@ -35,7 +35,8 @@ public class FrameProcessingTests
         });
         var transform = new DualImageTransformer();
         transform.LeftTransformer.TargetSize = transform.RightTransformer.TargetSize = new Size(16, 16);
-        using var pipeline = new EyeProcessingPipeline(new EyePipelineEventBus())
+        var bus = new EyePipelineEventBus();
+        using var pipeline = new EyeProcessingPipeline(bus)
         {
             VideoSource = source.Object,
             ImageTransformer = transform,
@@ -46,8 +47,16 @@ public class FrameProcessingTests
         for (int i = 0; i < 4; i++)
             Assert.IsNull(pipeline.RunUpdate());
 
+        var previews = 0;
+        void Preview(EyePipelineEvents.NewTransformedFrameEvent e)
+        {
+            previews++;
+            Assert.AreEqual(new Vec2b((byte)frameNumber, (byte)(100 + frameNumber)), e.image.At<Vec2b>(0, 0));
+        }
         for (int i = 5; i <= 10; i++)
         {
+            if (i == 6) bus.Subscribe<EyePipelineEvents.NewTransformedFrameEvent>(Preview);
+            if (i == 8) bus.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(Preview);
             var result = pipeline.RunUpdate();
             CollectionAssert.AreEqual(new float[] { .25f, 0f, .25f, .25f, 0f, .75f }, result);
             for (int channel = 0; channel < 8; channel++)
@@ -57,6 +66,7 @@ public class FrameProcessingTests
             }
         }
 
+        Assert.AreEqual(2, previews);
         // When both lids are closed the weighted vertical gaze used to divide by zero.
         runner.Setup(r => r.Run()).Returns(new float[] { .75f, .5f, 1f, .5f, .5f, 1f });
         CollectionAssert.AreEqual(new float[] { 0f, .25f, 0f, 0f, .25f, 0f }, pipeline.RunUpdate());

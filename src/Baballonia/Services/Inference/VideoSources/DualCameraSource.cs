@@ -65,26 +65,35 @@ public class DualCameraSource : IVideoSource
     {
         lock (_gate)
         {
-            using var newLeft = Acquire(_left, color);
-            using var newRight = Acquire(_right, color);
-            if (newLeft == null && newRight == null) return null;
+            var freshLeft = Refresh(_left, color, ref _lastLeft);
+            var freshRight = Refresh(_right, color, ref _lastRight);
+            if (!freshLeft && !freshRight) return null;
 
-            // Keep a shared OpenCV header only when a second camera can need this image later.
-            UpdateCache(newLeft, ref _lastLeft, _right != null);
-            UpdateCache(newRight, ref _lastRight, _left != null);
+            var left = _lastLeft;
+            var right = _lastRight;
+            if (left == null || right == null)
+            {
+                // Copy the available eye twice in one call. Keep it only if the other
+                // camera is attached and may need this frame when it next delivers.
+                var single = left ?? right!;
+                if (_left != null && _right != null) return Cv2.Repeat(single, 1, 2);
+                _lastLeft = _lastRight = null;
+                using (single) return Cv2.Repeat(single, 1, 2);
+            }
 
-            var left = newLeft ?? _lastLeft ?? newRight!;
-            var right = newRight ?? _lastRight ?? left;
-            if (left.Type() != right.Type()) return null;
+            var type = left.Type();
+            if (type != right.Type()) return null;
 
-            var width = Math.Min(left.Cols, right.Cols);
-            var height = Math.Min(left.Rows, right.Rows);
-            var result = new Mat(height, width * 2, left.Type());
+            var leftSize = left.Size();
+            var rightSize = right.Size();
+            var width = Math.Min(leftSize.Width, rightSize.Width);
+            var height = Math.Min(leftSize.Height, rightSize.Height);
+            var result = new Mat(height, width * 2, type);
             try
             {
                 // Write straight into the two output halves, without resizing matching frames.
-                CopyHalf(left, result, new Rect(0, 0, width, height));
-                CopyHalf(right, result, new Rect(width, 0, width, height));
+                CopyHalf(left, leftSize, result, new Rect(0, 0, width, height));
+                CopyHalf(right, rightSize, result, new Rect(width, 0, width, height));
                 return result;
             }
             catch
@@ -95,17 +104,21 @@ public class DualCameraSource : IVideoSource
         }
     }
 
-    private static void UpdateCache(Mat? image, ref Mat? cache, bool hasPeer)
+    private static bool Refresh(IVideoSource? camera, ColorType? color, ref Mat? cache)
     {
-        if (image == null) return;
+        // GetFrame transfers ownership. Retain that Mat directly instead of allocating
+        // another managed object and native OpenCV header for every incoming frame.
+        var image = Acquire(camera, color);
+        if (image == null) return false;
         cache?.Dispose();
-        cache = hasPeer ? new Mat(image, new Rect(0, 0, image.Width, image.Height)) : null;
+        cache = image;
+        return true;
     }
 
-    private static void CopyHalf(Mat image, Mat result, Rect bounds)
+    private static void CopyHalf(Mat image, Size imageSize, Mat result, Rect bounds)
     {
         using var half = new Mat(result, bounds);
-        if (image.Width == bounds.Width && image.Height == bounds.Height)
+        if (imageSize.Width == bounds.Width && imageSize.Height == bounds.Height)
             image.CopyTo(half);
         else
             Cv2.Resize(image, half, new Size(bounds.Width, bounds.Height));

@@ -1,8 +1,11 @@
 using System.Threading;
 using System.Threading.Tasks;
 using Baballonia.SDK;
+using Baballonia.Services;
+using Baballonia.Services.events;
 using Baballonia.Services.Inference;
 using Baballonia.Services.Inference.Enums;
+using Baballonia.Services.Inference.Models;
 using Baballonia.Services.Inference.VideoSources;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -28,6 +31,43 @@ public sealed class CaptureSignalTests
 
     private static Mat Frame(byte value) => new(3, 4, MatType.CV_8UC1, Scalar.All(value));
     private static SingleCameraSource Source(Capture capture) => new(NullLogger.Instance, capture, "test");
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FaceCropMatchesFullGrayConversionWithAndWithoutRawPreview(bool redChannel)
+    {
+        var capture = new FakeCapture();
+        var bus = new FacePipelineEventBus();
+        using var pipeline = new FaceProcessingPipeline(bus)
+        {
+            VideoSource = Source(capture),
+            ImageTransformer = new ImageTransformer
+            {
+                Transformation = new CameraSettings(Camera.Face, new RegionOfInterest(43, 34, 325, 289),
+                    Gamma: 1.2f, UseRedChannel: redChannel)
+            }
+        };
+        using var color = new Mat(480, 640, MatType.CV_8UC3);
+        Cv2.Randu(color, Scalar.All(0), Scalar.All(256));
+        using var gray = color.CvtColor(ColorConversionCodes.BGR2GRAY);
+        using var first = new Mat();
+        using var second = new Mat();
+        int outputs = 0, raw = 0;
+        bus.Subscribe<FacePipelineEvents.NewTransformedFrameEvent>(e => e.image.CopyTo(outputs++ == 0 ? first : second));
+        capture.Publish(color.Clone());
+        pipeline.RunUpdate();
+        bus.Subscribe<FacePipelineEvents.NewFrameEvent>(e =>
+        {
+            raw++;
+            Assert.AreEqual(0d, Cv2.Norm(gray, e.image));
+        });
+        capture.Publish(color.Clone());
+        pipeline.RunUpdate();
+        Assert.AreEqual(1, raw);
+        Assert.AreEqual(2, outputs);
+        Assert.AreEqual(0d, Cv2.Norm(first, second));
+    }
 
     [TestMethod]
     public void Publish_ReplacesPendingFrameAndResetsSignalOnAcquisition()
