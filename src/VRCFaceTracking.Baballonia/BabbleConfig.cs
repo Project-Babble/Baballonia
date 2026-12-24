@@ -1,27 +1,35 @@
-using Newtonsoft.Json;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
 
 namespace VRCFaceTracking.Baballonia;
 
 public static class BabbleConfig
 {
-    public static Config Config { get; private set; } = null!;
-
-    public static (bool, bool) GetSupportedFeatures()
+    // Older Baballonia clients set the receiver endpoint and mode in this file.
+    // Some v4 installations have no file. In that case, accept OSC on loopback only.
+    public static Config GetBabbleConfig(ILogger logger)
     {
-        var config = GetBabbleConfig();
-        return (config.IsEyeSupported, config.IsFaceSupported);
-    }
+        var directory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!;
+        var path = Path.Combine(directory, "BabbleConfig.json");
+        if (File.Exists(path))
+        {
+            try
+            {
+                var config = JsonSerializer.Deserialize<Config>(File.ReadAllText(path));
+                if (config is { Port: > 0 and <= 65535 } &&
+                    IPAddress.TryParse(config.Host, out var ip) && ip.AddressFamily == AddressFamily.InterNetwork)
+                    return config;
+                logger.LogWarning("Ignoring invalid BabbleConfig.json endpoint.");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            {
+                logger.LogWarning(error, "Could not load BabbleConfig.json.");
+            }
+        }
 
-    public static Config GetBabbleConfig()
-    {
-        if (Config != null) return Config;
-
-		string directoryName = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!;
-		string path = Path.Combine(directoryName, "BabbleConfig.json");
-		string value = File.ReadAllText(path);
-
-        Config = JsonConvert.DeserializeObject<Config>(value)!;
-        return Config;
+        return new Config("127.0.0.1", 8888, false, true);
     }
 }
