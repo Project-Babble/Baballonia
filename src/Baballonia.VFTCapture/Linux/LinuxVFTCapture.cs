@@ -1,7 +1,6 @@
 using Baballonia.VFTCapture.Linux.V4L2;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
-using System.Runtime.InteropServices;
 using Capture = Baballonia.SDK.Capture;
 
 namespace Baballonia.VFTCapture.Linux;
@@ -11,113 +10,60 @@ namespace Baballonia.VFTCapture.Linux;
 /// </summary>
 public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(source, logger)
 {
-    private Device? _device;
-    private CancellationTokenSource? _cts;
-    private Task? _captureTask;
-    private bool _loop;
+    private readonly object _lifecycle = new();
+    private Thread? _reader;
+    private volatile bool _stopRequested;
 
-    /// <summary>
-    /// Starts video capture and applies custom resolution and framerate settings.
-    /// </summary>
-    /// <returns>True if the video capture started successfully, otherwise false.</returns>
-    public override async Task<bool> StartCapture()
+    public override Task<bool> StartCapture()
     {
-        Logger.LogDebug("Starting VFT camera capture...");
-
-        using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+        lock (_lifecycle)
         {
-            try
-            {
-                SetTrackerState(setActive: true);
-
-                _device = Device.Connect(Source);
-
-                if (_device == null)
-                {
-                    Logger.LogError("Failed to connect to VFT device via V4L2");
-                    IsReady = false;
-                    return IsReady;
-                }
-
-                // Set capture mode to YUYV if possible
-                // Logger.LogInformation($"Using pixel format: {_device.PixelFormat}");
-                // if (_device.PixelFormat != v4l2_pix_fmt.V4L2_PIX_FMT_YUYV)
-                // {
-                //     Logger.LogWarning($"Device pixel format is {_device.PixelFormat}, expected YUYV");
-                // }
-
-                _device.StartCapture();
-                _loop = true;
-
-                _cts = new CancellationTokenSource();
-                var token = _cts.Token;
-                _captureTask = Task.Run(() => VideoCapture_UpdateLoop(token), token);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError(ex, "Failed to start VFT camera capture");
-                IsReady = false;
-                return IsReady;
-            }
+            if (IsDisposed) return Task.FromResult(false);
+            if (_reader?.IsAlive == true) return Task.FromResult(IsReady);
+            _stopRequested = false;
+            var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _reader = new Thread(() => ReadFrames(opened)) { IsBackground = true, Name = "VFT capture" };
+            _reader.Start();
+            return opened.Task;
         }
-
-        IsReady = _device != null;
-        Logger.LogDebug("VFT camera capture started successfully: " + IsReady);
-        return IsReady;
     }
 
-    private async Task VideoCapture_UpdateLoop(CancellationToken ct)
+    private void ReadFrames(TaskCompletionSource<bool> opened)
     {
-        Mat yuvConvert = new();
-        Mat yuyvMat = new();
-        while (!ct.IsCancellationRequested && _loop && _device != null)
+        try
         {
-            try
-            {
-                if (_device.CaptureFrame(out byte[]? frame))
-                {
-                    if (frame is { Length: > 0 })
-                    {
-                        IsReady = true;
+            SetTrackerState(true);
+            using var device = Device.Connect(Source);
+            if (device == null || _stopRequested) return;
+            device.StartCapture();
+            var pix = device.CurrentFormat.pix;
+            var stride = Math.Max(pix.bytesperline, pix.width * 2L);
+            using var processor = new VFTCommon.FrameProcessor();
 
-                        // Convert YUYV frame to Mat for processing
-                        var pix = _device.CurrentFormat.pix;
-                        yuyvMat = new Mat((int)pix.height, (int)pix.width, MatType.CV_8UC2);
-                        Marshal.Copy(frame, 0, yuyvMat.Data, frame.Length);
-
-                        // Apply the same processing pipeline as before
-                        yuvConvert = yuyvMat.CvtColor(ColorConversionCodes.YUV2GRAY_Y422, 0);
-                        yuvConvert = yuvConvert.ColRange(VFTCommon.ColumnRange);
-                        yuvConvert = yuvConvert.Resize(VFTCommon.ImageSize);
-                        yuvConvert = yuvConvert.GaussianBlur(VFTCommon.GaussianBlurSize, 0);
-
-                        var rawMat = yuvConvert.LUT(VFTCommon.Lut);
-                        SetRawMat(rawMat);
-                    }
-                    else
-                    {
-                        IsReady = false;
-                    }
-                }
-                else
-                {
-                    await Task.Delay(1, ct);
-                }
-            }
-            catch (TaskCanceledException)
+            void Decode(IntPtr data, int length)
             {
-                return;
+                if (length < stride * pix.height) return;
+                using var yuyv = Mat.FromPixelData((int)pix.height, (int)pix.width, MatType.CV_8UC2, data, stride);
+                SetRawMat(processor.Process(yuyv));
             }
-            catch (Exception ex)
-            {
-                Logger.LogError(ex, "Error in VFT capture loop");
-                IsReady = false;
-                await Task.Delay(10, ct);
-            }
+
+            IsReady = true;
+            opened.TrySetResult(true);
+            Action<IntPtr, int> process = Decode;
+            while (!_stopRequested)
+                device.ReadLatestFrame(process, 100);
         }
-
-        yuvConvert.Dispose();
-        yuyvMat.Dispose();
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "VFT capture failed");
+        }
+        finally
+        {
+            IsReady = false;
+            ClearRawMat();
+            opened.TrySetResult(false);
+            SetTrackerState(false);
+        }
     }
 
     private void SetTrackerState(bool setActive)
@@ -137,33 +83,19 @@ public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(sou
         }
     }
 
-    /// <summary>
-    /// Stops video capture and cleans up resources.
-    /// </summary>
-    /// <returns>True if capture stopped successfully, otherwise false.</returns>
     public override Task<bool> StopCapture()
     {
-        Logger.LogDebug("Stopping VFT camera capture...");
-
-        if (_device is null)
+        lock (_lifecycle)
         {
-            Logger.LogDebug("VFT Device is already null, returning false");
-            return Task.FromResult(false);
+            _stopRequested = true;
+            IsReady = false;
+            return Task.FromResult(_reader == null || _reader.Join(250));
         }
+    }
 
-        _loop = false;
-        IsReady = false;
-
-        if (_captureTask != null)
-        {
-            _cts?.Cancel();
-            _captureTask.Wait();
-        }
-
-        _device.Dispose();
-        _device = null;
-        SetTrackerState(false);
-        Logger.LogDebug("VFT camera capture stopped successfully");
-        return Task.FromResult(true);
+    public override void Dispose()
+    {
+        if (!_stopRequested) StopCapture();
+        base.Dispose();
     }
 }

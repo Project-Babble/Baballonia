@@ -7,12 +7,19 @@ public class IpCameraCaptureFactory(ILoggerFactory loggerFactory) : ICaptureFact
 {
     public Capture Create(string address)
     {
-        return new IpCameraCapture(address, loggerFactory.CreateLogger<IpCameraCapture>());
+        return new IpCameraCapture(address.Trim(), loggerFactory.CreateLogger<IpCameraCapture>());
     }
 
     public bool CanConnect(string address)
     {
-        return Uri.TryCreate(address, UriKind.RelativeOrAbsolute, out _) && address.StartsWith("http://");
+        if (string.IsNullOrWhiteSpace(address))
+            return false;
+
+        var trimmed = address.Trim();
+        return Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+               (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) &&
+               !string.IsNullOrWhiteSpace(uri.Host);
     }
 
     public string GetProviderName() => "Wireless/IP Camera";

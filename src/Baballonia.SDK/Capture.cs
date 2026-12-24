@@ -1,6 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
 using OpenCvSharp;
-using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace Baballonia.SDK;
 
@@ -11,7 +11,28 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
 {
     protected ILogger Logger = logger;
     private Mat? _rawMat;
-    private object _rawMatLock = new();
+    private readonly object _rawMatLock = new();
+    private readonly ManualResetEvent _frameReady = new(false);
+    private volatile bool _disposed;
+    private volatile bool _isReady;
+    private long _framesReceived;
+    private long _lastFrameReceivedUtcTicks;
+
+    /// <summary>
+    /// Signalled while the latest frame is waiting for acquisition. Borrowed by consumers,
+    /// owned by this capture. A waiter may also wake when the capture shuts down.
+    /// </summary>
+    public WaitHandle FrameWaitHandle => _frameReady;
+    public bool IsDisposed => _disposed;
+    public long FramesReceived => Volatile.Read(ref _framesReceived);
+    public DateTimeOffset? LastFrameReceivedUtc
+    {
+        get
+        {
+            var ticks = Volatile.Read(ref _lastFrameReceivedUtcTicks);
+            return ticks == 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero);
+        }
+    }
 
     /// <summary>
     /// Where this Capture source is currently pulling data from
@@ -26,13 +47,14 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
     /// </summary>
     public Mat? AcquireRawMat()
     {
-        Mat? result;
         lock (_rawMatLock)
         {
-            result = _rawMat;
+            var result = _rawMat;
+            if (result == null) return null;
             _rawMat = null;
+            _frameReady.Reset();
+            return result;
         }
-        return result;
     }
 
     /// <summary>
@@ -44,18 +66,49 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
     /// <param name="value">value</param>
     protected void SetRawMat(Mat value)
     {
+        Mat? dropped;
         lock (_rawMatLock)
         {
             if (ReferenceEquals(_rawMat, value)) return;
 
-            _rawMat?.Dispose();
-            _rawMat = value;
+            if (_disposed)
+            {
+                // A backend may finish reading a frame after StopCapture was requested.
+                dropped = value;
+            }
+            else
+            {
+                dropped = _rawMat;
+                _rawMat = value;
+                Volatile.Write(ref _lastFrameReceivedUtcTicks, DateTime.UtcNow.Ticks);
+                Volatile.Write(ref _framesReceived, _framesReceived + 1);
+                // Keep one slot. Replacement leaves the signal set, even under overload.
+                if (dropped == null) _frameReady.Set();
+            }
         }
+        dropped?.Dispose();
     }
+
+    protected void ClearRawMat() => AcquireRawMat()?.Dispose();
+
     /// <summary>
     /// Is this Capture source ready to produce data?
     /// </summary>
-    public bool IsReady { get; protected set; } = false;
+    public bool IsReady
+    {
+        get => _isReady && !_disposed;
+        protected set => _isReady = value;
+    }
+
+    public virtual CaptureDiagnostics GetDiagnostics()
+    {
+        var ready = IsReady;
+        return new CaptureDiagnostics(Source,
+            ready ? CaptureConnectionState.Streaming : CaptureConnectionState.Stopped,
+            ready, FramesReceived, LastFrameReceivedUtc, ConsecutiveFailures: 0,
+            ReconnectAttempts: 0, DecodeErrors: 0, LastFailureReason: null,
+            LastFailureUtc: null, NextRetryDelay: null);
+    }
 
     /// <summary>
     /// Start Capture on this source
@@ -69,5 +122,16 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
     /// <returns></returns>
     public abstract Task<bool> StopCapture();
 
-    public virtual void Dispose(){}
+    public virtual void Dispose()
+    {
+        lock (_rawMatLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _frameReady.Set();
+            _frameReady.Dispose();
+            _rawMat?.Dispose();
+            _rawMat = null;
+        }
+    }
 }

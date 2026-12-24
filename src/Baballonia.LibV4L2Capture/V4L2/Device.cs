@@ -6,11 +6,12 @@ namespace Baballonia.LibV4L2Capture.V4L2;
 public class Device : IDisposable {
     public void Dispose()
     {
+        if (_fileDescriptor < 0) return;
         StopCapture();
 
         for (var i = 0; i < _bufferStarts.Length; i++)
         {
-            if (_bufferStarts[i] != IntPtr.Zero && _bufferLengths[i] > 0)
+            if (_bufferStarts[i] != IntPtr.Zero && _bufferStarts[i] != -1 && _bufferLengths[i] > 0)
                 NativeMethods.munmap(_bufferStarts[i], _bufferLengths[i]);
         }
 
@@ -39,10 +40,10 @@ public class Device : IDisposable {
     public v4l2_pix_fmt PixelFormat { get; private set; }
     public Data.v4l2_format CurrentFormat { get; private set; }
 
-    private int _fileDescriptor;
+    private int _fileDescriptor = -1;
 
-    private IntPtr[] _bufferStarts;
-    private uint[] _bufferLengths;
+    private IntPtr[] _bufferStarts = [];
+    private uint[] _bufferLengths = [];
     private uint _bufferCount;
 
     public static Device? Connect(string address)
@@ -54,6 +55,19 @@ public class Device : IDisposable {
 
         if (!device.AttemptOpen())
             return null;
+        try
+        {
+            return Configure(device);
+        }
+        catch
+        {
+            device.Dispose();
+            throw;
+        }
+    }
+
+    private static Device Configure(Device device)
+    {
         var caps = device.GetCapabilities();
 
         if (!caps.HasFlag(V4L2Capabilities.VIDEO_CAPTURE)) throw new Exception("Device cannot capture video");
@@ -279,16 +293,12 @@ public class Device : IDisposable {
         if (ret < 0) throw new Exception($"VIDIOC_STREAMON failed: errno={Marshal.GetLastWin32Error()}");
     }
 
+    private readonly Data.pollfd[] _pollDescriptors = new Data.pollfd[1];
+
     public bool FrameReady(int timeoutMs = 0)
     {
-        Data.pollfd[] fds =
-        [
-            new()
-            {
-                fd = _fileDescriptor,
-                events = Data.POLLIN
-            }
-        ];
+        var fds = _pollDescriptors;
+        fds[0] = new Data.pollfd { fd = _fileDescriptor, events = Data.POLLIN };
 
         var ret = NativeMethods.poll(fds, 1, timeoutMs);
         if (ret < 0)
@@ -302,25 +312,32 @@ public class Device : IDisposable {
         return (revents & Data.POLLIN) != 0;
     }
 
-    public bool CaptureFrame(out byte[]? frame) {
-        frame = null;
-        if (!FrameReady())
-            return false;
+    // The mapped memory belongs to the driver again when the callback returns.
+    internal void ReadLatestFrame(Action<IntPtr, int> process, int timeoutMs)
+    {
+        if (!FrameReady(timeoutMs)) return;
 
-        Data.v4l2_buffer buf = default;
-        buf.type = v4l2_buf_type.V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = v4l2_memory.V4L2_MEMORY_MMAP;
-
-        var ret = NativeMethods.v4l2_ioctl_safe(_fileDescriptor, Ioctl.VIDIOC_DQBUF, ref buf);
-        if (ret != 0)
-            throw new Exception($"VIDIOC_DQBUF failed: errno={Marshal.GetLastWin32Error()}");
-
-        frame = new byte[buf.bytesused];
-        Marshal.Copy(_bufferStarts[buf.index], frame, 0, (int)buf.bytesused);
-
-        ret = NativeMethods.v4l2_ioctl_safe(_fileDescriptor, Ioctl.VIDIOC_QBUF, ref buf);
-        if (ret < 0) throw new Exception($"VIDIOC_QBUF failed: errno={Marshal.GetLastWin32Error()}");
-        return true;
+        // Avoid decoding stale frames after a stall. Bound the drain to one ring of buffers.
+        for (var i = 0; i < _bufferCount; i++)
+        {
+            Data.v4l2_buffer buf = default;
+            buf.type = v4l2_buf_type.V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buf.memory = v4l2_memory.V4L2_MEMORY_MMAP;
+            var ret = NativeMethods.v4l2_ioctl_safe(_fileDescriptor, Ioctl.VIDIOC_DQBUF, ref buf);
+            if (ret != 0) throw new Exception($"VIDIOC_DQBUF failed: errno={Marshal.GetLastWin32Error()}");
+            try
+            {
+                if (i + 1 < _bufferCount && FrameReady()) continue;
+                if (buf.index < _bufferCount && buf.bytesused > 0 && buf.bytesused <= _bufferLengths[buf.index])
+                    process(_bufferStarts[buf.index], checked((int)buf.bytesused));
+                return;
+            }
+            finally
+            {
+                ret = NativeMethods.v4l2_ioctl_safe(_fileDescriptor, Ioctl.VIDIOC_QBUF, ref buf);
+                if (ret < 0) throw new Exception($"VIDIOC_QBUF failed: errno={Marshal.GetLastWin32Error()}");
+            }
+        }
     }
 
     public void StopStreaming()

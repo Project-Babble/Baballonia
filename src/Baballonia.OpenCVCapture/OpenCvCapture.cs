@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using Capture = Baballonia.SDK.Capture;
 
@@ -9,11 +9,10 @@ namespace Baballonia.OpenCVCapture;
 /// </summary>
 public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) : Capture(source, logger)
 {
-    private VideoCapture? _videoCapture;
     private static readonly VideoCaptureAPIs PreferredBackend;
-
-    private Task? _updateTask;
-    private readonly CancellationTokenSource _updateTaskCts = new();
+    private readonly object _lifecycle = new();
+    private Thread? _reader;
+    private volatile bool _stopRequested;
 
     static OpenCvCapture()
     {
@@ -38,74 +37,90 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
         }
     }
 
-    public override async Task<bool> StartCapture()
+    public override Task<bool> StartCapture()
     {
-        using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+        lock (_lifecycle)
         {
-            try
-            {
-                if (int.TryParse(Source, out var index))
-                    _videoCapture = await Task.Run(() => VideoCapture.FromCamera(index, PreferredBackend), cts.Token);
-                else
-                    _videoCapture = await Task.Run(() => new VideoCapture(Source), cts.Token);
-            }
-            catch (Exception e)
-            {
-                logger.LogError("Error: {}", e);
-                IsReady = false;
-                return false;
-            }
+            if (IsDisposed) return Task.FromResult(false);
+            if (_reader?.IsAlive == true) return Task.FromResult(IsReady);
+            _stopRequested = false;
+            var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _reader = new Thread(() => ReadFrames(opened)) { IsBackground = true, Name = "OpenCV capture" };
+            _reader.Start();
+            return opened.Task;
         }
-
-        // Handle edge case cameras like the Varjo Aero that send frames in YUV
-        // This won't activate the IR illuminators, but it's a good idea to standardize inputs
-        _videoCapture.ConvertRgb = true;
-        IsReady = _videoCapture.IsOpened();
-
-        CancellationToken token = _updateTaskCts.Token;
-        _updateTask = Task.Run(() => VideoCapture_UpdateLoop(_videoCapture, token));
-
-        return IsReady;
     }
 
-    private Task VideoCapture_UpdateLoop(VideoCapture capture, CancellationToken ct)
+    private void ReadFrames(TaskCompletionSource<bool> opened)
     {
-        var frame = new Mat();
-        while (!ct.IsCancellationRequested)
+        // The reader owns the handle, including release. Never race a blocked native Read with Dispose.
+        try
         {
-            try
+            const string prefix = "/dev/video";
+            var local = int.TryParse(Source, out var index) ||
+                        (Source.StartsWith(prefix, StringComparison.Ordinal) &&
+                         int.TryParse(Source.AsSpan(prefix.Length), out index));
+            using var capture = local
+                ? VideoCapture.FromCamera(index, PreferredBackend)
+                : new VideoCapture(Source);
+            if (_stopRequested || (local && !capture.IsOpened())) return;
+
+            // Some streaming sources only start delivering after the first Read.
+            capture.ConvertRgb = true;
+            opened.TrySetResult(true);
+            while (!_stopRequested)
             {
-                IsReady = capture.Read(frame);
-                // no need to push empty Mat
-                if (IsReady)
-                    SetRawMat(frame);
-            }
-            catch (Exception)
-            {
-                // ignored
+                // A successful hand-off gives the consumer exclusive ownership of this Mat.
+                Mat? frame = new();
+                try
+                {
+                    if (capture.Read(frame) && !frame.Empty() && !_stopRequested)
+                    {
+                        IsReady = true;
+                        SetRawMat(frame);
+                        frame = null;
+                        continue;
+                    }
+                }
+                catch (OpenCVException ex)
+                {
+                    if (IsReady) Logger.LogWarning(ex, "Camera read failed");
+                }
+                finally
+                {
+                    frame?.Dispose();
+                }
+
+                IsReady = false;
+                if (!_stopRequested) Thread.Sleep(10); // A disconnected camera can fail immediately.
             }
         }
-
-        return Task.CompletedTask;
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "OpenCV capture failed");
+        }
+        finally
+        {
+            IsReady = false;
+            ClearRawMat();
+            opened.TrySetResult(false);
+        }
     }
 
     public override Task<bool> StopCapture()
     {
-        if (_videoCapture is null)
-            return Task.FromResult(false);
-
-        if (_updateTask != null) {
-            _updateTaskCts.Cancel();
-            _updateTask.Wait();
-        }
-
-        IsReady = false;
-        if (_videoCapture != null)
+        lock (_lifecycle)
         {
-            _videoCapture.Release();
-            _videoCapture.Dispose();
-            _videoCapture = null;
+            _stopRequested = true;
+            IsReady = false;
+            // Native drivers can block indefinitely. The background reader closes the handle on exit.
+            return Task.FromResult(_reader == null || _reader.Join(250));
         }
-        return Task.FromResult(true);
+    }
+
+    public override void Dispose()
+    {
+        if (!_stopRequested) StopCapture();
+        base.Dispose();
     }
 }

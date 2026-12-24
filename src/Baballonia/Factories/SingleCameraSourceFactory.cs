@@ -27,20 +27,20 @@ public class SingleCameraSourceFactory
 
     public SingleCameraSource? Create(string address, string providerName)
     {
-        ICaptureFactory? provider;
-        if (!string.IsNullOrEmpty(providerName))
+        var factories = _platformConnector.GetCaptureFactories();
+        // Prefer the latest-frame HTTP reader to OpenCV's generic URL backend unless explicitly overridden.
+        if (string.IsNullOrEmpty(providerName) && Uri.TryCreate(address, UriKind.Absolute, out var uri) &&
+            uri.Scheme is "http" or "https")
         {
-            provider = _platformConnector.GetCaptureFactories()
-                .FirstOrDefault(factory => factory.GetProviderName() == providerName && factory.CanConnect(address));
-            if(provider == null)
-                throw new ArgumentNullException($"No provider \"{provider}\" is not compatible with \"{address}\"");
-
+            factories = factories.OrderByDescending(f => f.GetProviderName() == "Wireless/IP Camera").ToArray();
         }
-        else
+
+        var provider = factories.FirstOrDefault(f =>
+            (string.IsNullOrEmpty(providerName) || f.GetProviderName() == providerName) && f.CanConnect(address));
+        if (provider == null)
         {
-            provider = _platformConnector.GetCaptureFactories().First(factory => factory.CanConnect(address));
-            if(provider == null)
-                throw new ArgumentNullException($"No suitable provider for {address} found");
+            _logger.LogError("No compatible camera provider found for {Provider}", providerName);
+            return null;
         }
 
         var capture = provider.Create(address);
@@ -48,21 +48,7 @@ public class SingleCameraSourceFactory
         return new SingleCameraSource(_loggerFactory.CreateLogger<SingleCameraSource>(), capture, address);
     }
 
-    public Task<SingleCameraSource?> CreateStart(string address)
-    {
-        var camera = address;
-        _deviceEnumerator.Cameras ??= _deviceEnumerator.UpdateCameras();
-        if (_deviceEnumerator.Cameras.TryGetValue(camera, out var mappedAddress))
-        {
-            camera = mappedAddress;
-        }
-
-        var provider = _platformConnector.GetCaptureFactories().FirstOrDefault(factory => factory.CanConnect(camera));
-        if (provider == null)
-            throw new ArgumentNullException($"No provider for {address} not found");
-
-        return CreateStart(address, provider.GetProviderName());
-    }
+    public Task<SingleCameraSource?> CreateStart(string address) => CreateStart(address, string.Empty);
 
     public Task<SingleCameraSource?> CreateStart(string address, string providerName)
     {
@@ -74,30 +60,48 @@ public class SingleCameraSourceFactory
             camera = mappedAddress;
         }
 
-        return Task.Run<SingleCameraSource?>(() =>
+        return Task.Run<SingleCameraSource?>(async () =>
         {
             var cameraSource = Create(camera, providerName);
             if (cameraSource == null)
                 return null;
 
-            if (!cameraSource.Start())
+            var opened = false;
+            try
             {
-                _logger.LogError("Could not initialize {}", address);
+                var sw = Stopwatch.StartNew();
+                var timeout = TimeSpan.FromSeconds(13);
+                if (!await cameraSource.StartAsync().WaitAsync(timeout).ConfigureAwait(false))
+                {
+                    _logger.LogError("Could not initialize camera with {Provider}", providerName);
+                    return null;
+                }
+
+                var handles = cameraSource.GetFrameWaitHandles();
+                while (handles.Length != 0)
+                {
+                    var remaining = timeout - sw.Elapsed;
+                    if (remaining <= TimeSpan.Zero || !handles[0].WaitOne(remaining))
+                        break;
+                    using var testFrame = cameraSource.GetFrame();
+                    if (testFrame == null) continue;
+                    opened = true;
+                    return cameraSource;
+                }
+
+                var diagnostics = cameraSource.GetDiagnostics();
+                _logger.LogError("No camera data with {Provider}. Last failure: {Failure}", providerName, diagnostics.LastFailureReason);
                 return null;
             }
-
-            Stopwatch sw = Stopwatch.StartNew();
-            var timeout = TimeSpan.FromSeconds(13);
-            while (sw.Elapsed < timeout)
+            catch (TimeoutException)
             {
-                var testFrame = cameraSource.GetFrame();
-                if (testFrame != null)
-                    return cameraSource;
+                _logger.LogError("Timed out opening camera with {Provider}", providerName);
+                return null;
             }
-
-            _logger.LogError("No data was received from {}, with {}, closing... Maybe the camera is opened somewhere else?", address, providerName);
-            cameraSource.Dispose();
-            return null;
+            finally
+            {
+                if (!opened) cameraSource.Dispose();
+            }
         });
     }
 }

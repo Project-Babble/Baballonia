@@ -1,9 +1,8 @@
-﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System.Buffers.Binary;
 using System.IO.Ports;
 using System.Numerics;
-using System.Text.RegularExpressions;
 using Capture = Baballonia.SDK.Capture;
 
 namespace Baballonia.SerialCameraCapture;
@@ -16,7 +15,7 @@ public sealed class SerialCameraCapture(string source, ILogger<SerialCameraCaptu
 {
     private const int BaudRate = 3000000;
     private const ulong EtvrHeader = 0xd8ff0000a1ffa0ff, EtvrHeaderMask = 0xffff0000ffffffff;
-    private bool _isDisposed;
+    private int _isDisposed;
 
     private readonly SerialPort _serialPort = new()
     {
@@ -38,7 +37,7 @@ public sealed class SerialCameraCapture(string source, ILogger<SerialCameraCaptu
 
             IsReady = true;
             Logger.LogDebug("Starting data loop for serial camera");
-            DataLoop();
+            _ = DataLoop(_serialPort.BaseStream);
 
             Logger.LogDebug("Starting serial camera started!");
         }
@@ -51,90 +50,77 @@ public sealed class SerialCameraCapture(string source, ILogger<SerialCameraCaptu
         return Task.FromResult(IsReady);
     }
 
-    private async void DataLoop()
+    private async Task DataLoop(Stream stream)
     {
-        Logger.LogDebug("Serial camera data loop started");
         var buffer = new byte[2048];
         try
         {
             while (_serialPort.IsOpen)
             {
-                var stream = _serialPort.BaseStream;
-                for (var bufferPosition = 0; bufferPosition < sizeof(ulong);) bufferPosition += await stream.ReadAsync(buffer, bufferPosition, sizeof(ulong) - bufferPosition);
+                await stream.ReadExactlyAsync(buffer.AsMemory(0, sizeof(ulong))).ConfigureAwait(false);
                 var header = BinaryPrimitives.ReadUInt64LittleEndian(buffer);
-
-                for (; (header & EtvrHeaderMask) != EtvrHeader; header = header >> 8 | (ulong)buffer[0] << 56)
-                    while (await stream.ReadAsync(buffer, 0, 1) == 0) /**/;
+                while ((header & EtvrHeaderMask) != EtvrHeader)
+                {
+                    await stream.ReadExactlyAsync(buffer.AsMemory(0, 1)).ConfigureAwait(false);
+                    header = header >> 8 | (ulong)buffer[0] << 56;
+                }
 
                 var jpegSize = (ushort)(header >> BitOperations.TrailingZeroCount(~EtvrHeaderMask));
+                if (jpegSize < 4) continue;
                 if (buffer.Length < jpegSize)
                     Array.Resize(ref buffer, jpegSize);
 
                 BinaryPrimitives.WriteUInt16LittleEndian(buffer, 0xd8ff);
-                for (var bufferPosition = 2; bufferPosition < jpegSize;)
-                    bufferPosition += await stream.ReadAsync(buffer, bufferPosition, jpegSize - bufferPosition);
+                await stream.ReadExactlyAsync(buffer.AsMemory(2, jpegSize - 2)).ConfigureAwait(false);
+                if (BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(jpegSize - 2, 2)) != 0xd9ff)
+                    continue;
 
-                var last = BinaryPrimitives.ReadUInt16LittleEndian(buffer[(jpegSize - 2)..jpegSize]);
-                if (last == 0xd9ff) //if the last two bytes arent the end of stream pattern, the image is corrupt
-                {
-                    var newFrame = Mat.FromImageData(buffer);
-                    // Only update the frame count if the image data has actually changed
-                    if (newFrame.Width > 0 && newFrame.Height > 0) SetRawMat(newFrame);
-                    else newFrame.Dispose();
-                }
+                var frame = Mat.FromImageData(buffer.AsSpan(0, jpegSize), ImreadModes.Color);
+                if (frame.Empty()) frame.Dispose();
+                else SetRawMat(frame);
             }
-        }
-        catch (ObjectDisposedException)
-        {
-            // Handle when the device is unplugged
-            Logger.LogWarning("Serial port was disposed - device likely unplugged");
-            await StopCapture();
-            Dispose();
-
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Error stopping serial camera capture");
-            await StopCapture();
+            if (IsReady)
+            {
+                Logger.LogWarning(ex, "Serial camera read failed");
+                await StopCapture().ConfigureAwait(false);
+            }
         }
     }
 
     public override Task<bool> StopCapture()
     {
+        IsReady = false;
         try
         {
             _serialPort.Close();
-            IsReady = false;
             return Task.FromResult(true);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            Logger.LogDebug(ex, "Failed to close serial port");
             return Task.FromResult(false);
         }
     }
 
-    private void Dispose(bool disposing)
-    {
-        if (_isDisposed) return;
-
-        if (disposing)
-        {
-            Logger.LogDebug("Disposing serial camera capture resources...");
-            StopCapture(); // xlinka 11/8/24: Ensure capture stops before disposing resources
-            _serialPort?.Dispose(); // xlinka 11/8/24: Dispose of serial port if initialized
-            Logger.LogDebug("Serial camera capture resources disposed");
-        }
-        _isDisposed = true;
-    }
-
     public override void Dispose()
     {
-        Dispose(true);
-        GC.SuppressFinalize(this); // xlinka 11/8/24: Suppress finalization as resources are now disposed
-    }
-
-    ~SerialCameraCapture()
-    {
-        Dispose(false);
+        if (Interlocked.Exchange(ref _isDisposed, 1) != 0) return;
+        IsReady = false;
+        try
+        {
+            _serialPort.Dispose();
+        }
+        catch (Exception ex)
+        {
+            // On unplug the driver can fail while draining an already closed device.
+            Logger.LogDebug(ex, "Failed to dispose disconnected serial port");
+        }
+        finally
+        {
+            base.Dispose();
+        }
     }
 }

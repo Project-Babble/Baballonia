@@ -1,213 +1,281 @@
+﻿using Baballonia.SDK;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
-using System.Net.Http.Headers;
-using System.Text;
+using System.Diagnostics;
 using Capture = Baballonia.SDK.Capture;
 
 namespace Baballonia.IPCameraCapture;
 
-/// <summary>
-/// Captures and decodes a known-size MJPEG stream, commonly used by IP Cameras
-/// https://github.com/Larry57/SimpleMJPEGStreamViewer
-/// https://stackoverflow.com/questions/3801275/how-to-convert-image-to-byte-array
-/// </summary>
-public sealed class IpCameraCapture(string url, ILogger<IpCameraCapture> logger) : Capture(url, logger)
+/// <summary>Read MJPEG directly into a reusable buffer and decode the newest complete image in each read.</summary>
+public sealed class IpCameraCapture : Capture
 {
-    private readonly CancellationTokenSource _cancellationTokenSource = new();
+    private readonly IpCameraCaptureOptions _options;
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private readonly object _diagnostics = new();
+    private CancellationTokenSource? _cts;
+    private Task? _loop;
+    private CaptureConnectionState _state;
+    private int _failures;
+    private int _reconnects;
+    private long _decodeErrors;
+    private DateTimeOffset? _lastFailure;
+    private string? _reason;
+    private TimeSpan? _delay;
 
-    private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(2);
+    public IpCameraCapture(string url, ILogger<IpCameraCapture> logger)
+        : this(url, logger, new IpCameraCaptureOptions()) { }
 
-    // JPEG delimiters
-    private const byte PicMarker = 0xFF;
-    private const byte PicStart = 0xD8;
-    private const byte PicEnd = 0xD9;
-
-    public override Task<bool> StartCapture()
+    public IpCameraCapture(string url, ILogger<IpCameraCapture> logger, IpCameraCaptureOptions options)
+        : base(url, logger)
     {
-        Task.Run(() => RunCaptureLoop(Source, null, null, _cancellationTokenSource.Token));
-        return Task.FromResult(true);
+        options.Validate();
+        _options = options;
     }
 
-    /// <summary>
-    /// Keeps the stream connected for as long as the capture is running, reconnecting after any non-stop button cancellation / failure
-    /// </summary>
-    private async Task RunCaptureLoop(string url, string? login, string? password, CancellationToken cancellationToken)
+    public override async Task<bool> StartCapture()
     {
-        while (!cancellationToken.IsCancellationRequested)
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
         {
-            try
+            if (IsDisposed) return false;
+            if (_loop is { IsCompleted: false }) return true;
+            if (!Uri.TryCreate(Source, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             {
-                await StartStreaming(url, login, password, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                Logger.LogWarning(ex, "IP camera stream for '{Url}' dropped, reconnecting in {Delay}s...", url, ReconnectDelay.TotalSeconds);
-            }
-
-            IsReady = false;
-
-            try
-            {
-                await Task.Delay(ReconnectDelay, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-        }
-    }
-
-    /// <summary>
-    /// Start a MJPEG on a http stream
-    /// </summary>
-    /// <param name="url">url of the http stream (only basic auth is implemented)</param>
-    /// <param name="login">optional login</param>
-    /// <param name="password">optional password (only basic auth is implemented)</param>
-    /// <param name="cancellationToken">cancellation token used to cancel the stream parsing</param>
-    /// <param name="chunkMaxSize">Max chunk byte size when reading stream</param>
-    /// <param name="frameBufferSize">Maximum frame byte size</param>
-    /// <returns></returns>
-    ///
-    private async Task StartStreaming(string url, string? login, string? password, CancellationToken cancellationToken,
-        int chunkMaxSize = 1024, int frameBufferSize = 1024 * 1024)
-    {
-        using var cli = new HttpClient();
-
-        if (!string.IsNullOrEmpty(login) && !string.IsNullOrEmpty(password))
-            cli.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
-                Convert.ToBase64String(Encoding.ASCII.GetBytes($"{login}:{password}")));
-
-        using var stream = await cli.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
-
-        IsReady = true;
-
-        var streamBuffer = new byte[chunkMaxSize];      // Stream chunk read
-        var frameBuffer = new byte[frameBufferSize];    // Frame buffer
-
-        var frameIdx = 0;       // Last written byte location in the frame buffer
-        var inPicture = false;  // Are we currently parsing a picture ?
-        byte current = 0x00;    // The last byte read
-        byte previous = 0x00;   // The byte before
-
-        // Linked token source for the timeout
-        using var timeoutCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-
-        // Continuously pump the stream. The cancellation token is used to get out of there,
-        // and the timeout token is used to detect a stalled stream.
-        while (true)
-        {
-            timeoutCancellationTokenSource.CancelAfter(ConnectionTimeout);
-
-            int streamLength;
-            try
-            {
-                streamLength = await stream.ReadAsync(streamBuffer, 0, chunkMaxSize, timeoutCancellationTokenSource.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException($"No data received from {url} for {ConnectionTimeout.TotalSeconds} seconds.");
-            }
-
-            if (streamLength == 0)
-                throw new IOException("Camera stream ended unexpectedly.");
-
-            ParseStreamBuffer(frameBuffer, ref frameIdx, streamLength, streamBuffer, ref inPicture, ref previous, ref current);
-        };
-    }
-
-    // Parse the stream buffer
-
-    private void ParseStreamBuffer(byte[] frameBuffer, ref int frameIdx, int streamLength, byte[] streamBuffer,
-        ref bool inPicture, ref byte previous, ref byte current)
-    {
-        var idx = 0;
-        while (idx < streamLength)
-        {
-            if (inPicture)
-            {
-                ParsePicture(frameBuffer, ref frameIdx, ref streamLength, streamBuffer, ref idx, ref inPicture,
-                    ref previous, ref current);
-            }
-            else
-            {
-                SearchPicture(frameBuffer, ref frameIdx, ref streamLength, streamBuffer, ref idx, ref inPicture,
-                    ref previous, ref current);
-            }
-        }
-    }
-
-    // While we are looking for a picture, look for a FFD8 (end of JPEG) sequence.
-    private void SearchPicture(byte[] frameBuffer, ref int frameIdx, ref int streamLength, byte[] streamBuffer,
-        ref int idx, ref bool inPicture, ref byte previous, ref byte current)
-    {
-        do
-        {
-            previous = current;
-            current = streamBuffer[idx++];
-
-            // JPEG picture start ?
-            if (previous == PicMarker && current == PicStart)
-            {
-                frameIdx = 2;
-                frameBuffer[0] = PicMarker;
-                frameBuffer[1] = PicStart;
-                inPicture = true;
-                return;
-            }
-        } while (idx < streamLength);
-    }
-
-    // While we are parsing a picture, fill the frame buffer until a FFD9 is reach.
-    private void ParsePicture(byte[] frameBuffer, ref int frameIdx, ref int streamLength, byte[] streamBuffer,
-        ref int idx, ref bool inPicture, ref byte previous, ref byte current)
-    {
-        do
-        {
-            previous = current;
-            current = streamBuffer[idx++];
-            frameBuffer[frameIdx++] = current;
-
-            // JPEG picture end ?
-            if (previous == PicMarker && current == PicEnd)
-            {
-                // Using a memory stream this way prevent arrays copy and allocations
-                using (var s = new MemoryStream(frameBuffer, 0, frameIdx))
+                lock (_diagnostics)
                 {
-                    try
-                    {
-                        var mat = Mat.FromImageData(TrimEnd(frameBuffer));
-                        SetRawMat(mat);
-                    }
-                    catch (Exception)
-                    {
-                        // We don't care about badly decoded pictures
-                    }
+                    _state = CaptureConnectionState.Faulted;
+                    _reason = "Camera URL must be an absolute HTTP or HTTPS address.";
+                    _lastFailure = DateTimeOffset.UtcNow;
                 }
-
-                inPicture = false;
-                return;
+                return false;
             }
-        } while (idx < streamLength);
+
+            var cts = new CancellationTokenSource();
+            _cts?.Dispose();
+            _cts = cts;
+            lock (_diagnostics)
+            {
+                _state = CaptureConnectionState.Connecting;
+                _failures = 0;
+                _delay = null;
+            }
+            _loop = Task.Run(() => RunAsync(uri, cts.Token));
+            return true;
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
     }
 
-    public override Task<bool> StopCapture()
+    public override async Task<bool> StopCapture()
     {
-        _cancellationTokenSource.Cancel();
-        IsReady = false;
-        return Task.FromResult(true);
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _cts?.Cancel();
+            if (_loop != null) await _loop.ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _loop = null;
+            _cts?.Dispose();
+            _cts = null;
+            IsReady = false;
+            ClearRawMat();
+            lock (_diagnostics)
+            {
+                _state = CaptureConnectionState.Stopped;
+                _delay = null;
+            }
+            _lifecycle.Release();
+        }
     }
 
-    private static byte[] TrimEnd(byte[] array)
+    public override void Dispose()
     {
-        int lastIndex = Array.FindLastIndex(array, b => b != 0);
+        // Closing the SDK slot first prevents a concurrent start or late frame after disposal.
+        base.Dispose();
+        StopCapture().Wait(TimeSpan.FromSeconds(2));
+    }
 
-        Array.Resize(ref array, lastIndex + 1);
+    public override CaptureDiagnostics GetDiagnostics()
+    {
+        var source = Uri.TryCreate(Source, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+            ? new UriBuilder(uri) { UserName = "", Password = "", Query = "", Fragment = "" }.Uri.ToString()
+            : "(invalid camera URL)";
+        lock (_diagnostics)
+        {
+            return new CaptureDiagnostics(source, _state, IsReady, FramesReceived, LastFrameReceivedUtc,
+                _failures, _reconnects, _decodeErrors, _reason, _lastFailure, _delay);
+        }
+    }
 
-        return array;
+    private async Task RunAsync(Uri uri, CancellationToken stop)
+    {
+        // Reuse the same storage through reconnects, including failures before the first JPEG arrives.
+        var buffer = GC.AllocateUninitializedArray<byte>(_options.MaxFrameBufferSize);
+        using var client = new HttpClient(new SocketsHttpHandler
+        {
+            ConnectTimeout = _options.ConnectTimeout,
+            MaxResponseDrainSize = 0
+        }) { Timeout = _options.ConnectTimeout };
+
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, stop)
+                        .ConfigureAwait(false);
+                    response.EnsureSuccessStatusCode();
+                    await using var stream = await response.Content.ReadAsStreamAsync(stop).ConfigureAwait(false);
+                    await ReadFramesAsync(stream, buffer, stop).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    IsReady = false;
+                    ClearRawMat();
+                    // Do not put camera credentials or query strings into diagnostics.
+                    string reason = ex switch
+                    {
+                        HttpRequestException { StatusCode: { } status } => $"HTTP {(int)status}",
+                        OperationCanceledException => "Connection timed out.",
+                        TimeoutException or EndOfStreamException => ex.Message,
+                        _ => ex.GetType().Name
+                    };
+                    TimeSpan delay;
+                    lock (_diagnostics)
+                    {
+                        _state = CaptureConnectionState.Reconnecting;
+                        _reconnects++;
+                        _failures++;
+                        _reason = reason;
+                        _lastFailure = DateTimeOffset.UtcNow;
+                        delay = TimeSpan.FromMilliseconds(Math.Min(_options.MaxReconnectDelay.TotalMilliseconds,
+                            _options.InitialReconnectDelay.TotalMilliseconds * Math.Pow(2, Math.Min(30, _failures - 1))));
+                        _delay = delay;
+                    }
+                    Logger.LogWarning("IP camera {Host} disconnected ({Reason}). Retrying in {Delay}.",
+                        uri.Host, reason, delay);
+                    await Task.Delay(delay, stop).ConfigureAwait(false);
+                    lock (_diagnostics) _delay = null;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+    }
+
+    private async Task ReadFramesAsync(Stream stream, byte[] buffer, CancellationToken stop)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        var lastFrame = Stopwatch.GetTimestamp();
+        int count = 0;
+        while (!stop.IsCancellationRequested)
+        {
+            // A camera trickling bytes indefinitely must not evade the complete-frame deadline.
+            var remaining = _options.FrameTimeout - Stopwatch.GetElapsedTime(lastFrame);
+            if (remaining <= TimeSpan.Zero) throw Stall(count);
+            timeout.CancelAfter(remaining < _options.ReadTimeout ? remaining : _options.ReadTimeout);
+            int read;
+            try
+            {
+                var length = Math.Min(_options.ChunkBufferSize, buffer.Length - count);
+                read = await stream.ReadAsync(buffer.AsMemory(count, length), timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+            {
+                throw Stall(count);
+            }
+            timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            if (read == 0) throw new EndOfStreamException("Camera stream ended (EOF).");
+
+            var frame = ParseLatest(buffer, ref count, read);
+            if (frame == null) continue;
+            lastFrame = Stopwatch.GetTimestamp();
+            if (!IsReady)
+            {
+                lock (_diagnostics)
+                {
+                    _state = CaptureConnectionState.Streaming;
+                    _failures = 0;
+                    IsReady = true;
+                }
+            }
+            SetRawMat(frame);
+        }
+
+        static TimeoutException Stall(int count) =>
+            new(count >= 2 ? "Partial JPEG frame stalled." : "Camera stream stalled.");
+    }
+
+    private Mat? ParseLatest(byte[] buffer, ref int count, int read)
+    {
+        // The retained prefix is either a partial JPEG, one possible marker byte or empty.
+        // Search only the new bytes and the previous byte, even on very fragmented reads.
+        Span<byte> data = buffer.AsSpan(0, count + read);
+        int offset = Math.Max(0, count - 1);
+        int start = count >= 2 ? 0 : -1;
+        Span<byte> latest = default;
+        while (offset < data.Length)
+        {
+            int next = data[offset..].IndexOf((byte)0xff);
+            if (next < 0) break;
+            int marker = offset + next;
+            if (marker + 1 == data.Length) break;
+            offset = marker + 1;
+            if (data[offset] == 0xd8)
+            {
+                if (start >= 0) RecordDecodeError();
+                start = marker;
+            }
+            else if (data[offset] == 0xd9 && start >= 0)
+            {
+                var jpeg = data[start..(offset + 1)];
+                if (jpeg.Length < 10) RecordDecodeError();
+                else latest = jpeg;
+                start = -1;
+            }
+        }
+
+        Mat? frame = null;
+        if (!latest.IsEmpty)
+        {
+            try
+            {
+                frame = Cv2.ImDecode(latest, ImreadModes.Color);
+                if (frame.Empty())
+                {
+                    frame.Dispose();
+                    frame = null;
+                }
+            }
+            catch (OpenCVException)
+            {
+                frame?.Dispose();
+                frame = null;
+            }
+            if (frame == null) RecordDecodeError();
+        }
+
+        if (start == 0 && data.Length == buffer.Length)
+        {
+            RecordDecodeError();
+            start = -1;
+        }
+        count = start >= 0 ? data.Length - start : data[^1] == 0xff ? 1 : 0;
+        if (count > 0 && start != 0) data[^count..].CopyTo(data);
+        return frame;
+    }
+
+    private void RecordDecodeError()
+    {
+        lock (_diagnostics) _decodeErrors++;
     }
 }

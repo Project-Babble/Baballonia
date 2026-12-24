@@ -2,6 +2,8 @@
 using Baballonia.Services.Inference.Enums;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Baballonia.Services.Inference.VideoSources;
 
@@ -11,6 +13,8 @@ public class SingleCameraSource : IVideoSource
     public Size CameraSize;
     private string _cameraAddress;
     private readonly Capture _capture;
+    private readonly WaitHandle[] _frameHandles;
+    private int _disposed;
 
     public SingleCameraSource(
         ILogger logger,
@@ -19,21 +23,19 @@ public class SingleCameraSource : IVideoSource
     {
         _logger = logger;
         _capture = capture;
+        _frameHandles = [capture.FrameWaitHandle];
         _cameraAddress = cameraAddress;
         CameraSize = new Size(0, 0);
     }
 
-    public bool Start()
-    {
-        _capture.StartCapture();
-        return true;
-    }
+    public WaitHandle[] GetFrameWaitHandles() =>
+        Volatile.Read(ref _disposed) == 0 && !_capture.IsDisposed ? _frameHandles : [];
 
-    public bool Stop()
-    {
-        _capture.StopCapture();
-        return true;
-    }
+    public CaptureDiagnostics GetDiagnostics() => _capture.GetDiagnostics();
+
+    public Task<bool> StartAsync() => _capture.StartCapture();
+    public bool Start() => StartAsync().GetAwaiter().GetResult();
+    public bool Stop() => _capture.StopCapture().GetAwaiter().GetResult();
 
     /// <summary>
     /// Captures Image and transforms it to target colorspace
@@ -42,27 +44,28 @@ public class SingleCameraSource : IVideoSource
     /// <returns>captured image</returns>
     public Mat? GetFrame(ColorType? color = null)
     {
-        if (!_capture.IsReady) return null;
-
-
+        // Drain the slot even if capture became unavailable after publishing its last frame.
         var rawMat = _capture.AcquireRawMat();
         if (rawMat == null)
             return null;
 
+        if (!_capture.IsReady || rawMat.Empty())
+        {
+            rawMat.Dispose();
+            return null;
+        }
+
         CameraSize.Width = rawMat.Width;
         CameraSize.Height = rawMat.Height;
 
-        Mat image;
-        if (color == null ||
-            color == (rawMat.Channels() == 1 ? ColorType.Gray8 : ColorType.Bgr24))
+        var grayscale = rawMat.Channels() == 1;
+        if (color == null || color == (grayscale ? ColorType.Gray8 : ColorType.Bgr24))
+            return rawMat;
+
+        using (rawMat)
         {
-            image = rawMat;
-        }
-        else
-        {
-            var convertedMat = new Mat();
-            Cv2.CvtColor(rawMat, convertedMat,
-                (rawMat.Channels() == 1)
+            return rawMat.CvtColor(
+                grayscale
                     ? color switch
                     {
                         ColorType.Bgr24 => ColorConversionCodes.GRAY2BGR,
@@ -75,17 +78,19 @@ public class SingleCameraSource : IVideoSource
                         ColorType.Rgb24 => ColorConversionCodes.BGR2RGB,
                         ColorType.Rgba32 => ColorConversionCodes.BGR2RGBA,
                     });
-            image = convertedMat;
         }
-
-        if (image.Empty())
-            return null;
-            
-        return image;
     }
 
     public void Dispose()
     {
-        Stop();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try
+        {
+            Stop();
+        }
+        finally
+        {
+            _capture.Dispose();
+        }
     }
 }

@@ -1,4 +1,3 @@
-﻿using System.Runtime.InteropServices;
 using Baballonia.LibV4L2Capture.V4L2;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
@@ -8,112 +7,84 @@ namespace Baballonia.LibV4L2Capture;
 
 public sealed class LibV4L2Capture(string source, ILogger<LibV4L2Capture> logger) : Capture(source, logger)
 {
-    private Device? _device;
-    private CancellationTokenSource? _cts;
-    private Task? _captureTask;
+    private readonly object _lifecycle = new();
+    private Thread? _reader;
+    private volatile bool _stopRequested;
 
     public override Task<bool> StartCapture()
     {
+        lock (_lifecycle)
+        {
+            if (IsDisposed) return Task.FromResult(false);
+            if (_reader?.IsAlive == true) return Task.FromResult(IsReady);
+            _stopRequested = false;
+            var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _reader = new Thread(() => ReadFrames(opened)) { IsBackground = true, Name = "V4L2 capture" };
+            _reader.Start();
+            return opened.Task;
+        }
+    }
+
+    private void ReadFrames(TaskCompletionSource<bool> opened)
+    {
         try
         {
-            _device = Device.Connect(Source);
+            using var device = Device.Connect(Source);
+            if (device == null || _stopRequested) return;
+            device.StartCapture();
+            var pix = device.CurrentFormat.pix;
+            var stride = Math.Max(pix.bytesperline, pix.width * 2L);
 
-            if (_device == null)
-                return Task.FromResult(false);
-
-            Logger.LogInformation($"Using pixel format: {_device.PixelFormat}");
-
-            _device.StartCapture();
-            IsReady = true;
-        }
-        catch (Exception e)
-        {
-            Logger.LogError(e.ToString());
-            return Task.FromResult(false);
-        }
-
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
-
-        _captureTask = Task.Run(() => VideoCapture_UpdateLoop(token), token);
-
-        return Task.FromResult(true);
-    }
-
-    private void DecodeMJPEG(byte[] frame)
-    {
-        var mat = Cv2.ImDecode(frame, ImreadModes.Grayscale);
-        SetRawMat(mat);
-    }
-
-    private void DecodeYUYV(byte[] frame, uint width, uint height)
-    {
-        var yuyvMat = new Mat((int)height, (int)width, MatType.CV_8UC2);
-        Marshal.Copy(frame, 0, yuyvMat.Data, frame.Length);
-
-        var grayMat = new Mat();
-        Cv2.CvtColor(yuyvMat, grayMat, ColorConversionCodes.YUV2GRAY_YUY2);
-        SetRawMat(grayMat);
-    }
-
-    private async Task VideoCapture_UpdateLoop(CancellationToken ct)
-    {
-        while (!ct.IsCancellationRequested && _device != null)
-        {
-            try
+            void Decode(IntPtr data, int length)
             {
-                if (_device.CaptureFrame(out byte[]? frame))
+                Mat frame;
+                if (device.PixelFormat == v4l2_pix_fmt.V4L2_PIX_FMT_MJPEG)
                 {
-                    if (frame is { Length: > 0 })
-                    {
-                        switch (_device.PixelFormat)
-                        {
-                            case v4l2_pix_fmt.V4L2_PIX_FMT_MJPEG:
-                                DecodeMJPEG(frame);
-                                break;
-                            case v4l2_pix_fmt.V4L2_PIX_FMT_YUYV:
-                                var pix = _device.CurrentFormat.pix;
-                                DecodeYUYV(frame, pix.width, pix.height);
-                                break;
-                            default:
-                                throw new ArgumentOutOfRangeException();
-                        }
-                    }
+                    using var jpeg = Mat.FromPixelData(1, length, MatType.CV_8UC1, data);
+                    frame = Cv2.ImDecode(jpeg, ImreadModes.Grayscale);
                 }
                 else
                 {
-                    await Task.Delay(1, ct);
+                    if (length < stride * pix.height) return;
+                    using var yuyv = Mat.FromPixelData((int)pix.height, (int)pix.width, MatType.CV_8UC2, data, stride);
+                    frame = yuyv.CvtColor(ColorConversionCodes.YUV2GRAY_YUY2);
                 }
+
+                if (frame.Empty()) frame.Dispose();
+                else SetRawMat(frame);
             }
-            // catch (TaskCanceledException)
-            // {
-            //     return;
-            // }
-            catch(Exception e)
-            {
-                SetRawMat(new Mat());
-                IsReady = false;
-                Logger.LogError(e.ToString());
-                _device.Dispose();
-                break;
-            }
+
+            IsReady = true;
+            opened.TrySetResult(true);
+            Action<IntPtr, int> process = Decode;
+            while (!_stopRequested)
+                device.ReadLatestFrame(process, 100);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "V4L2 capture failed");
+        }
+        finally
+        {
+            IsReady = false;
+            ClearRawMat();
+            opened.TrySetResult(false);
         }
     }
 
     public override Task<bool> StopCapture()
     {
-        if (_device is null)
-            return Task.FromResult(false);
-
-        if (_captureTask != null)
+        lock (_lifecycle)
         {
-            _cts?.Cancel();
-            _captureTask.Wait();
+            _stopRequested = true;
+            IsReady = false;
+            return Task.FromResult(_reader == null || _reader.Join(250));
         }
+    }
 
-        IsReady = false;
-        _device?.Dispose();
-        _device = null;
-        return Task.FromResult(true);
+    public override void Dispose()
+    {
+        if (!_stopRequested) StopCapture();
+        base.Dispose();
     }
 }

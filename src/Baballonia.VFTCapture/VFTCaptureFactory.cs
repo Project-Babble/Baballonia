@@ -21,7 +21,8 @@ public class VFTCaptureFactory(ILoggerFactory loggerFactory) : ICaptureFactory
     public bool CanConnect(string address)
     {
         // address will be either the device's friendly name, or its numerical index 0, 1, 2...
-        var lowered = address.ToLower();
+        if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && !uri.IsFile) return false;
+        var lowered = address.ToLowerInvariant();
 
         // Hack - prevent VFTCapture from opening Babble trackers
         if (lowered == "openiristracker") return false;

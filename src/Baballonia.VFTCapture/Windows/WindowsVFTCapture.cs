@@ -9,114 +9,93 @@ namespace Baballonia.VFTCapture.Windows;
 /// </summary>
 public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(source, logger)
 {
-    private readonly Mat _originalMat = new();
-    private VideoCapture? _videoCapture;
-    private bool _loop;
+    private readonly object _lifecycle = new();
+    private Thread? _reader;
+    private volatile bool _stopRequested;
 
-    /// <summary>
-    /// Starts video capture and applies custom resolution and framerate settings.
-    /// </summary>
-    /// <returns>True if the video capture started successfully, otherwise false.</returns>
-    public override async Task<bool> StartCapture()
+    public override Task<bool> StartCapture()
     {
-        Logger.LogDebug("Starting VFT camera capture...");
-
-        using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+        lock (_lifecycle)
         {
-            try
+            if (IsDisposed) return Task.FromResult(false);
+            if (_reader?.IsAlive == true) return Task.FromResult(IsReady);
+            _stopRequested = false;
+            var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _reader = new Thread(() => ReadFrames(opened)) { IsBackground = true, Name = "VFT capture" };
+            _reader.Start();
+            return opened.Task;
+        }
+    }
+
+    private void ReadFrames(TaskCompletionSource<bool> opened)
+    {
+        var activated = false;
+        try
+        {
+            activated = WindowsUsbCommunicator.activate_tracker(0);
+            if (_stopRequested) return;
+            using var capture = int.TryParse(Source, out var index)
+                ? VideoCapture.FromCamera(index, VideoCaptureAPIs.MSMF)
+                : new VideoCapture(Source);
+            if (_stopRequested || !capture.IsOpened()) return;
+            capture.ConvertRgb = false;
+
+            using var original = new Mat();
+            using var processor = new VFTCommon.FrameProcessor();
+            opened.TrySetResult(true);
+            while (!_stopRequested)
             {
-                // Open the VFT device and initialize it.
-                SetTrackerState(setActive: true);
-
-                // Initialize VideoCapture with URL, timeout for robustness
-                if (int.TryParse(Source, out var index))
-                    _videoCapture = await Task.Run(() => VideoCapture.FromCamera(index, VideoCaptureAPIs.MSMF), cts.Token);
-                else
-                    _videoCapture = await Task.Run(() => new VideoCapture(Source), cts.Token);
-
-                _videoCapture.ConvertRgb = false;
-
-                _loop = true;
-                _ = Task.Run(VideoCapture_UpdateLoop);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError(ex, "Failed to start VFT camera capture");
+                try
+                {
+                    if (capture.Read(original) && original.IsContinuous() &&
+                        original.Total() * original.ElemSize() >= 400 * 400 * 2 && !_stopRequested)
+                    {
+                        using var yuyv = Mat.FromPixelData(400, 400, MatType.CV_8UC2, original.Data);
+                        var frame = processor.Process(yuyv);
+                        IsReady = true;
+                        SetRawMat(frame);
+                        continue;
+                    }
+                }
+                catch (OpenCVException ex)
+                {
+                    if (IsReady) Logger.LogWarning(ex, "VFT camera read failed");
+                }
                 IsReady = false;
-                return IsReady;
+                if (!_stopRequested) Thread.Sleep(10);
             }
         }
-
-        IsReady = _videoCapture!.IsOpened();
-        Logger.LogDebug("VFT camera capture started successfully: " + IsReady);
-        return IsReady;
-    }
-
-    private Task VideoCapture_UpdateLoop()
-    {
-        Mat yuyvMat = new();
-        Mat yuvConvert = new();
-        while (_loop)
+        catch (Exception ex)
         {
-            try
+            Logger.LogError(ex, "VFT capture failed");
+        }
+        finally
+        {
+            IsReady = false;
+            ClearRawMat();
+            opened.TrySetResult(false);
+            if (activated)
             {
-                IsReady = _videoCapture?.Read(_originalMat) == true;
-                if (!IsReady) continue;
-
-                yuyvMat = Mat.FromPixelData(400, 400, MatType.CV_8UC2, _originalMat.Data);
-
-                yuvConvert = yuyvMat.CvtColor(ColorConversionCodes.YUV2GRAY_Y422, 0);
-                yuvConvert = yuvConvert.ColRange(VFTCommon.ColumnRange);
-                yuvConvert = yuvConvert.Resize(VFTCommon.ImageSize);
-                yuvConvert = yuvConvert.GaussianBlur(VFTCommon.GaussianBlurSize, 0);
-
-                var rawMat = yuvConvert.LUT(VFTCommon.Lut);
-                SetRawMat(rawMat);
-            }
-            // catch (TaskCanceledException)
-            // {
-            //     return;
-            // }
-            catch (Exception)
-            {
-                // ignored
+                try { WindowsUsbCommunicator.deactivate_tracker(0); }
+                catch (Exception ex) { Logger.LogWarning(ex, "Failed to deactivate VFT"); }
             }
         }
-        yuyvMat.Dispose();
-        yuvConvert.Dispose();
-
-        return Task.CompletedTask;
     }
 
-    private void SetTrackerState(bool setActive)
-    {
-        if (setActive)
-            WindowsUsbCommunicator.activate_tracker(0);
-        else
-            WindowsUsbCommunicator.deactivate_tracker(0);
-    }
-
-    /// <summary>
-    /// Stops video capture and cleans up resources.
-    /// </summary>
-    /// <returns>True if capture stopped successfully, otherwise false.</returns>
     public override Task<bool> StopCapture()
     {
-        Logger.LogDebug("Stopping VFT camera capture...");
-
-        if (_videoCapture is null)
+        lock (_lifecycle)
         {
-            Logger.LogDebug("VFT VideoCapture is already null, returning false");
-            return Task.FromResult(false);
+            _stopRequested = true;
+            IsReady = false;
+            // Only the reader may release the native handle, even if a driver blocks on Read.
+            return Task.FromResult(_reader == null || _reader.Join(250));
         }
+    }
 
-        _loop = false;
-        IsReady = false;
-        _videoCapture.Release();
-        _videoCapture.Dispose();
-        _videoCapture = null;
-        SetTrackerState(false);
-        Logger.LogDebug("VFT camera capture stopped successfully");
-        return Task.FromResult(true);
+    public override void Dispose()
+    {
+        if (!_stopRequested) StopCapture();
+        base.Dispose();
     }
 }
