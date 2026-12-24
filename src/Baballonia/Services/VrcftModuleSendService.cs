@@ -8,28 +8,28 @@ public class VrcftModuleSendService : OscSendService
 {
     public VrcftModuleSendService(ILogger<OscSendService> logger, IOscTarget oscTarget) : base(logger, oscTarget)
     {
-        UpdateTarget(new IPEndPoint(IPAddress.Parse(OscTarget.DestinationAddress), OscTarget.OutPort));
+        ApplyTarget();
 
-        OscTarget.PropertyChanged += (_, args) =>
-        {
-            if (args.PropertyName is not nameof(IOscTarget.OutPort))
-            {
-                return;
-            }
+        OscTarget.PropertyChanged += OnTargetChanged;
+    }
 
-            if (OscTarget.OutPort == default)
-            {
-                OscTarget.OutPort = 8888;
-            }
+    private void OnTargetChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName is nameof(IOscTarget.OutPort) or nameof(IOscTarget.DestinationAddress))
+            ApplyTarget();
+    }
 
-            if (OscTarget.DestinationAddress is not null)
-            {
-                UpdateTarget(new IPEndPoint(IPAddress.Parse(OscTarget.DestinationAddress), OscTarget.OutPort));
-            }
-            else
-            {
-                OscTarget.DestinationAddress = IPAddress.Loopback.ToString();
-            }
-        };
+    private void ApplyTarget()
+    {
+        // A partially edited or invalid route must not keep sending to the previous consumer.
+        UpdateTarget(OscTarget.OutPort is > 0 and <= 65535 &&
+            IPAddress.TryParse(OscTarget.DestinationAddress, out var address)
+                ? new IPEndPoint(address, OscTarget.OutPort) : null);
+    }
+
+    public override void Dispose()
+    {
+        OscTarget.PropertyChanged -= OnTargetChanged;
+        base.Dispose();
     }
 }

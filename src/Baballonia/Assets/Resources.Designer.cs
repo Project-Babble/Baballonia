@@ -365,7 +365,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_BundledVrcft_Description", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to VRCFaceTracking is also running, so VRChat will receive parameters twice. Close VRCFaceTracking or switch to another output..
         /// </summary>
@@ -374,7 +374,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_BundledVrcft_ExternalWarning", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Use Native VRCFaceTracking.
         /// </summary>
@@ -383,7 +383,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_BundledVrcft_Header", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Parsed parameters ({0}).
         /// </summary>
@@ -392,7 +392,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_BundledVrcft_Parameters_Header", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Avatar: {0} ({1}).
         /// </summary>
@@ -401,7 +401,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_BundledVrcft_Status", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Waiting for an avatar....
         /// </summary>
@@ -410,7 +410,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_BundledVrcft_Status_Waiting", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Output to VRChat directly using a bundled VRCFaceTracking. No desktop app required!.
         /// </summary>
@@ -419,7 +419,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Output_BundledVrcft_Description", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Output to VRChat using bundled VRCFaceTracking.
         /// </summary>
@@ -428,7 +428,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Output_BundledVrcft_Header", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Choose where Baballonia sends your tracking data.
         /// </summary>
@@ -437,7 +437,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Output_Description", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Output.
         /// </summary>
@@ -446,7 +446,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Output_Header", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Output to the VRCFaceTracking desktop app, Resonite, ChilloutVR. Supports any application listening on port 8888..
         /// </summary>
@@ -455,7 +455,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Output_OtherApps_Description", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Output to other apps.
         /// </summary>
@@ -464,7 +464,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Output_OtherApps_Header", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Output to VRChat's native eye and face tracking directly. Experimental, not all avatars are configured for this..
         /// </summary>
@@ -473,7 +473,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Output_VrchatNative_Description", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Output to VRChat using VRChat's Native Eye/Face Tracking.
         /// </summary>
@@ -482,7 +482,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Output_VrchatNative_Header", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Apps.
         /// </summary>
@@ -491,7 +491,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_Title_Header", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Eye tracking.
         /// </summary>
@@ -500,7 +500,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_VrchatNative_Eye", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Face tracking.
         /// </summary>
@@ -509,7 +509,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Apps_VrchatNative_Face", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Cheek Expressions.
         /// </summary>
@@ -1407,7 +1407,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Home_Face_Capture_Camera_Not_Running", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Eye/Brow Data Capture.
         /// </summary>
@@ -1416,7 +1416,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Home_Face_Capture_Eye", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Face data capture was interrupted.
         /// </summary>
@@ -1425,7 +1425,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Home_Face_Capture_Interrupted", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Mouth Data Capture.
         /// </summary>
@@ -1434,7 +1434,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Home_Face_Capture_Mouth", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to The VR overlay didn't respond. It may be out of date..
         /// </summary>
@@ -1443,7 +1443,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Home_Face_Capture_Overlay_Unresponsive", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Enable "Share eye/face data" in Settings to run a data capture.
         /// </summary>
@@ -1452,7 +1452,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Home_Face_Capture_Sharing_Disabled", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Face data uploaded, thank you!.
         /// </summary>
@@ -1461,7 +1461,7 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("Home_Face_Capture_Uploaded", resourceCulture);
             }
         }
-        
+
         /// <summary>
         ///   Looks up a localized string similar to Left Camera Address.
         /// </summary>
@@ -2622,5 +2622,16 @@ namespace Baballonia.Assets {
                 return ResourceManager.GetString("VRC_ModuleMode_Placeholder", resourceCulture);
             }
         }
+        public static string RouteMissing => ResourceManager.GetString("RouteMissing", resourceCulture);
+        public static string RouteDuplicate => ResourceManager.GetString("RouteDuplicate", resourceCulture);
+        public static string RouteDisabled => ResourceManager.GetString("RouteDisabled", resourceCulture);
+        public static string RouteCustom => ResourceManager.GetString("RouteCustom", resourceCulture);
+        public static string RouteCollision => ResourceManager.GetString("RouteCollision", resourceCulture);
+        public static string RouteMismatch => ResourceManager.GetString("RouteMismatch", resourceCulture);
+        public static string RouteMatch => ResourceManager.GetString("RouteMatch", resourceCulture);
+        public static string RouteRestart => ResourceManager.GetString("RouteRestart", resourceCulture);
+        public static string RouteInvalid => ResourceManager.GetString("RouteInvalid", resourceCulture);
+        public static string RouteRefresh => ResourceManager.GetString("RouteRefresh", resourceCulture);
+        public static string RouteApply => ResourceManager.GetString("RouteApply", resourceCulture);
     }
 }

@@ -305,7 +305,7 @@
     <value>{0} komitova</value>
   </data>
   <data name="Firmware_Flashing_Wireless_Prompt" xml:space="preserve">
-    <value>Flešovanje prilagođenog firmware-a na Babble Tracker najbolje funkcioniše kada je uređaj prvo podešen na „Bežični” režim. 
+    <value>Flešovanje prilagođenog firmware-a na Babble Tracker najbolje funkcioniše kada je uređaj prvo podešen na „Bežični” režim.
 Ne morate da unosite Wi-Fi podatke. Samo prebacite tracker u „Bežični” režim, a zatim ga ponovo pokrenite pre flešovanja.</value>
   </data>
   <data name="Firmware_Flashing_Header_Alert" xml:space="preserve">

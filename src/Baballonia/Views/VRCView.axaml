@@ -84,6 +84,15 @@
                             PlaceholderText="{x:Static assets:Resources.VRC_ModuleMode_Placeholder}"
                             IsEnabled="{Binding VrcftDetected}"/>
                 </Grid>
+                <StackPanel IsVisible="{Binding IsOtherAppsSelected}" Spacing="8">
+                  <TextBlock Text="{Binding RouteStatus}" TextWrapping="Wrap" />
+                  <WrapPanel>
+                    <Button Margin="0,0,8,8" Command="{Binding RefreshRouteCommand}"
+                            Content="{x:Static assets:Resources.RouteRefresh}" />
+                    <Button Margin="0,0,8,8" Command="{Binding MatchPortCommand}"
+                            Content="{x:Static assets:Resources.RouteApply}" IsVisible="{Binding CanMatchPort}" />
+                  </WrapPanel>
+                </StackPanel>
 
                 <!-- Bundled VRCFaceTracking: avatar details and parsed parameters -->
                 <StackPanel Spacing="8" IsVisible="{Binding IsBundledVrcftSelected}">

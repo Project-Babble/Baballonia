@@ -976,4 +976,37 @@ This is usually easy to fix! Just install the “Tracking Loss Fix” firmware b
   <data name="Tray_Exit" xml:space="preserve">
       <value>Exit</value>
   </data>
+  <data name="RouteMissing" xml:space="preserve">
+    <value>No Babble module config found. Install and start the VRCFT module, then check again.</value>
+  </data>
+  <data name="RouteDuplicate" xml:space="preserve">
+    <value>Multiple Babble module configs found. Check which one VRCFT loads before changing ports.</value>
+  </data>
+  <data name="RouteDisabled" xml:space="preserve">
+    <value>The VRCFT module has both eyes and face disabled. Select the inputs you use.</value>
+  </data>
+  <data name="RouteCustom" xml:space="preserve">
+    <value>Check the custom host and port manually. No address has been changed.</value>
+  </data>
+  <data name="RouteCollision" xml:space="preserve">
+    <value>OSC input is already using the module port {0}. Choose another input port in Settings.</value>
+  </data>
+  <data name="RouteMismatch" xml:space="preserve">
+    <value>Baballonia sends to {0}. The local VRCFT module expects {1}. Change this only if you use VRCFT.</value>
+  </data>
+  <data name="RouteMatch" xml:space="preserve">
+    <value>Output and VRCFT module ports match ({0}). Check the selected mode and confirm movement in VRCFT.</value>
+  </data>
+  <data name="RouteRestart" xml:space="preserve">
+    <value>Restart VRCFT to apply the new mode.</value>
+  </data>
+  <data name="RouteInvalid" xml:space="preserve">
+    <value>Could not read or save the module settings. Check BabbleConfig.json and its permissions.</value>
+  </data>
+  <data name="RouteRefresh" xml:space="preserve">
+    <value>Check VRCFT settings</value>
+  </data>
+  <data name="RouteApply" xml:space="preserve">
+    <value>Use module output port</value>
+  </data>
 </root>

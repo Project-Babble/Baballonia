@@ -310,7 +310,7 @@
     <value>{0} commits</value>
   </data>
   <data name="Firmware_Flashing_Wireless_Prompt" xml:space="preserve">
-    <value>Flashing av egendefinert fastvare på Babble Tracker fungerer best når enheten først er satt i «Trådløs»-modus. 
+    <value>Flashing av egendefinert fastvare på Babble Tracker fungerer best når enheten først er satt i «Trådløs»-modus.
 Du trenger ikke å skrive inn Wi-Fi-opplysninger. Bare bytt trackeren til «Trådløs»-modus, og start den på nytt før du flasher.</value>
   </data>
   <data name="Firmware_Flashing_Header_Alert" xml:space="preserve">
@@ -912,9 +912,6 @@ Dette er vanligvis lett å fikse! Bare installer «Tracking Loss Fix»-fastvaren
   </data>
   <data name="Settings_DFR_Header" xml:space="preserve">
     <value>Bruk DFR</value>
-  </data>
-  <data name="Settings_DFR_Description" xml:space="preserve">
-    <value>Aktiver Pimax4All dynamisk foveated rendering for valgte titler</value>
   </data>
   <data name="Firmware_Mode_Both" xml:space="preserve">
     <value>Begge</value>

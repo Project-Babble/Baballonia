@@ -1,4 +1,4 @@
-﻿using Baballonia.Contracts;
+using Baballonia.Contracts;
 using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace Baballonia.Models;
@@ -24,6 +24,9 @@ public partial class OscTarget : ObservableValidator, IOscTarget
     public OscTarget(ILocalSettingsService localSettingsService)
     {
         localSettingsService.Load(this);
-        PropertyChanged += (_, _) => localSettingsService.Save(this);
+        PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName != nameof(IsConnected)) localSettingsService.Save(this);
+        };
     }
 }

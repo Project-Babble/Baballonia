@@ -1,15 +1,13 @@
 ﻿using Baballonia.Assets;
 using Baballonia.Contracts;
-using Baballonia.Helpers;
+using Baballonia.Services;
 using Baballonia.Models;
 using CommunityToolkit.Mvvm.ComponentModel;
-using System;
+using CommunityToolkit.Mvvm.Input;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
-using System.IO;
-using System.Text.Json;
-using System.Threading.Tasks;
+using System.Net;
 
 namespace Baballonia.ViewModels.SplitViewPane;
 
@@ -57,39 +55,18 @@ public partial class VrcViewModel : ViewModelBase
         Resources.Firmware_Mode_None
     ];
 
-    private string _baballoniaModulePath;
+    [ObservableProperty] private string _routeStatus = "";
+    [ObservableProperty] private bool _canMatchPort;
+    private readonly ExternalModuleInitializer _moduleInitializer;
+    private readonly IOscTarget _target;
+    private bool _reading;
+    private bool _restartRequired;
 
-    private bool TryGetModuleConfig(out ModuleConfig? config)
+    public VrcViewModel(ILocalSettingsService localSettingsService, INativeVrcftService nativeVrcft,
+        IOscTarget target, ExternalModuleInitializer moduleInitializer)
     {
-        if (!Directory.Exists(Utils.VrcftLibsDirectory))
-        {
-            config = null;
-            return false;
-        }
-
-        var moduleFiles = Directory.GetFiles(Utils.VrcftLibsDirectory, "*.json", SearchOption.AllDirectories);
-        foreach (var moduleFile in moduleFiles)
-        {
-            if (Path.GetFileName(moduleFile) != "BabbleConfig.json") continue;
-
-            var contents = File.ReadAllText(moduleFile);
-            if (string.IsNullOrEmpty(contents))
-            {
-                // How do we even get here??
-                config = null;
-                return false;
-            }
-            var possibleBabbleConfig = JsonSerializer.Deserialize<ModuleConfig>(contents);
-            if (possibleBabbleConfig != null) _baballoniaModulePath = moduleFile;
-            config = possibleBabbleConfig;
-            return true;
-        }
-        config = null;
-        return false;
-    }
-
-    public VrcViewModel(ILocalSettingsService localSettingsService, INativeVrcftService nativeVrcft)
-    {
+        _moduleInitializer = moduleInitializer;
+        _target = target;
         _localSettingsService = localSettingsService;
         NativeVrcft = nativeVrcft;
 
@@ -105,22 +82,15 @@ public partial class VrcViewModel : ViewModelBase
         var mode = OutputModeSettings.Read(localSettingsService);
         SelectedOutputMode = OutputModes.FirstOrDefault(o => o.Mode == mode) ?? OutputModes[0];
 
-        VrcftDetected = TryGetModuleConfig(out var config);
-        if (VrcftDetected && config is not null)
-        {
-            SelectedModuleMode = config.IsEyeSupported switch
-            {
-                true => config.IsFaceSupported ? Resources.Firmware_Mode_Both : Resources.Firmware_Mode_Eyes,
-                false => config.IsFaceSupported ? Resources.Firmware_Mode_Face : Resources.Firmware_Mode_None
-            };
-        }
+        RefreshRoute();
 
         // Load before saving on change: Load sets properties one at a time, and saving mid-load
         // would overwrite the not-yet-loaded ones (e.g. face tracking) with their defaults
         localSettingsService.Load(this);
         PropertyChanged += (_, p) =>
         {
-            localSettingsService.Save(this);
+            if (p.PropertyName is nameof(UseNativeVrcEyeTracking) or nameof(UseNativeVrcFaceTracking))
+                localSettingsService.Save(this);
         };
     }
 
@@ -138,30 +108,60 @@ public partial class VrcViewModel : ViewModelBase
             SelectedOutputMode = OutputModes.First(o => o.Mode == OutputMode.OtherApps);
     }
 
-    private async Task WriteModuleConfig(ModuleConfig config)
+    [RelayCommand]
+    private void RefreshRoute() => ReadModule(false, null);
+
+    [RelayCommand]
+    private void MatchPort() => ReadModule(true, null);
+
+    partial void OnSelectedModuleModeChanged(string? value)
     {
-        if (!string.IsNullOrWhiteSpace(_baballoniaModulePath))
-            await File.WriteAllTextAsync(_baballoniaModulePath, JsonSerializer.Serialize(config));
+        if (!_reading && value != null && ModuleModeOptions.Contains(value))
+            ReadModule(false, (value == Resources.Firmware_Mode_Both || value == Resources.Firmware_Mode_Eyes,
+                value == Resources.Firmware_Mode_Both || value == Resources.Firmware_Mode_Face));
     }
 
-    async partial void OnSelectedModuleModeChanged(string? value)
+    private void ReadModule(bool matchPort, (bool Eye, bool Face)? mode)
     {
+        _reading = true;
+        CanMatchPort = false;
         try
         {
-            if (!TryGetModuleConfig(out var oldConfig)) return;
-            var newConfig = value switch
+            var module = _moduleInitializer.Refresh(out var error, mode);
+            VrcftDetected = module != null;
+            if (module == null)
             {
-                var v when v == Resources.Firmware_Mode_Both => new ModuleConfig(oldConfig!.Host, oldConfig.Port, true, true),
-                var v when v == Resources.Firmware_Mode_Eyes => new ModuleConfig(oldConfig!.Host, oldConfig.Port, true, false),
-                var v when v == Resources.Firmware_Mode_Face => new ModuleConfig(oldConfig!.Host, oldConfig.Port, false, true),
-                var v when v == Resources.Firmware_Mode_None => new ModuleConfig(oldConfig!.Host, oldConfig.Port, false, false),
-                _ => throw new InvalidOperationException()
-            };
-            await WriteModuleConfig(newConfig);
+                SelectedModuleMode = null;
+                RouteStatus = error ?? Resources.RouteInvalid;
+                return;
+            }
+
+            if (mode.HasValue) _restartRequired = true;
+            SelectedModuleMode = module.IsEyeSupported
+                ? (module.IsFaceSupported ? Resources.Firmware_Mode_Both : Resources.Firmware_Mode_Eyes)
+                : (module.IsFaceSupported ? Resources.Firmware_Mode_Face : Resources.Firmware_Mode_None);
+            var local = IPAddress.TryParse(module.Host, out var address) && IPAddress.IsLoopback(address) &&
+                IPAddress.TryParse(_target.DestinationAddress, out var destination) && address.Equals(destination);
+            var port = module.Port;
+            if (!module.IsEyeSupported && !module.IsFaceSupported)
+                RouteStatus = Resources.RouteDisabled;
+            else if (!local)
+                RouteStatus = Resources.RouteCustom;
+            else if (_target.InPort == port)
+                RouteStatus = string.Format(Resources.RouteCollision, port);
+            else
+            {
+                if (matchPort) _target.OutPort = port;
+                CanMatchPort = _target.OutPort != port;
+                RouteStatus = CanMatchPort
+                    ? string.Format(Resources.RouteMismatch, _target.OutPort, port)
+                    : string.Format(Resources.RouteMatch, port);
+            }
+            if (_restartRequired) RouteStatus += " " + Resources.RouteRestart;
         }
-        catch (Exception)
+        finally
         {
-            // ignore lol
+            _reading = false;
         }
     }
 }

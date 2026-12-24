@@ -163,6 +163,11 @@ public partial class App : Application
 
             services.AddHostedService(provider => provider.GetService<OscRecvService>()!);
             services.AddHostedService(provider => provider.GetService<ParameterSenderService>()!);
+            if (Utils.IsSupportedDesktopOS)
+            {
+                services.AddSingleton<ExternalModuleInitializer>();
+                services.AddHostedService(provider => provider.GetRequiredService<ExternalModuleInitializer>());
+            }
 
             // Configuration
             IConfiguration config = new ConfigurationBuilder()
@@ -254,6 +259,7 @@ public partial class App : Application
 
         var mainService = Ioc.Default.GetService<IMainService>();
         var settings = Ioc.Default.GetService<ILocalSettingsService>();
+        (Ioc.Default.GetService<ICalibrationService>() as CalibrationService)?.FlushPendingSettings();
         settings?.ForceSave();
 
         mainService?.Teardown();
