@@ -94,7 +94,9 @@ Baballonia supports many kinds of hardware for eye and face tracking:
 #### Measuring tracking latency
 
 From the repository root, run `dotnet test src/Baballonia.Tests -c Release --filter FullyQualifiedName~FrameToOscLatencyTests --logger "console;verbosity=detailed"`.
-The test sends synthetic 640×480 frames through the capture SDK, CPU face model, filter and OSC sender. It measures the first packet and all 45 channels on localhost after warm-up. The timings exclude sensor exposure, camera transport, decoding and avatar rendering.
+The test sends synthetic 640×480 frames through the capture SDK, face model, filter and OSC sender. It measures the first packet and all 45 channels on localhost after warm-up. The timings exclude sensor exposure, camera transport, decoding and avatar rendering.
+
+For the eye and face models alone, replace the filter with `FullyQualifiedName~ModelLatencyTests`. This measures 200 calls per model, including tensor transfers and reading the output. Both benchmarks use CPU by default. Set `BABALLONIA_BENCH_GPU=1` to request acceleration and check the reported provider in the test output.
 
 #### Publishing
 

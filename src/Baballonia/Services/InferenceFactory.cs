@@ -18,14 +18,13 @@ public class InferenceFactory
         _loggerFactory = loggerFactory;
     }
 
-    public DefaultInferenceRunner Create(string modelPath)
+    public DefaultInferenceRunner Create(string modelPath, bool isEyeModel = false)
     {
         var useGpu = _localSettings.ReadSetting<bool>("AppSettings_UseGPU", false);
-        _loggerFactory.CreateLogger<DefaultInferenceRunner>();
 
         var inference = new DefaultInferenceRunner(_loggerFactory);
 
-        inference.Setup(modelPath, useGpu);
+        inference.Setup(modelPath, useGpu, isEyeModel);
         _logger.LogDebug("Loaded model {filename} with hash {ModelHash}", Path.GetFileName(modelPath), Utils.GenerateMD5(modelPath));
 
         return inference;

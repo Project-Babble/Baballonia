@@ -6,12 +6,14 @@ using OpenCvSharp;
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 
 namespace Baballonia.Services;
 
 public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRunner, IDisposable
 {
     public Size InputSize { get; private set; }
+    public string ExecutionProvider { get; private set; } = "Uninitialized";
     public int OutputSize { get; private set; }
     public DenseTensor<float> InputTensor { get; private set; }
     private ILogger _logger;
@@ -25,18 +27,39 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
     /// <summary>
     /// Loads/reloads the ONNX model and setups the environment
     /// </summary>
-    public void Setup(string modelPath, bool useGpu = true)
+    public void Setup(string modelPath, bool useGpu = true, bool isEyeModel = false)
     {
         if (!File.Exists(modelPath))
             throw new FileNotFoundException($"{modelPath} does not exist");
 
         _logger = loggerFactory.CreateLogger(this.GetType().Name + "." + Path.GetFileName(modelPath));
 
-        using var sessionOptions = SetupSessionOptions();
+        try
+        {
+            LoadModel(modelPath, useGpu, isEyeModel);
+        }
+        catch (OnnxRuntimeException ex) when (useGpu)
+        {
+            // A driver can accept registration but fail during graph compilation or the first run.
+            _logger.LogWarning(ex, "Could not initialize accelerated inference for {ModelPath}. Retrying on CPU", modelPath);
+            LoadModel(modelPath, false, isEyeModel);
+        }
+    }
+
+    private void LoadModel(string modelPath, bool useGpu, bool isEyeModel)
+    {
+        using var sessionOptions = SetupSessionOptions(isEyeModel);
+        var provider = "CPU";
         if (useGpu)
-            ConfigurePlatformSpecificGpu(sessionOptions, modelPath);
+            provider = ConfigurePlatformSpecificGpu(sessionOptions);
         else
+        {
+            // The small two-tower eye CNN runs faster on x64 without NCHWc layout
+            // conversions. Keep the full optimizer for the larger face network.
+            if (isEyeModel && RuntimeInformation.ProcessArchitecture == Architecture.X64)
+                sessionOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_EXTENDED;
             sessionOptions.AppendExecutionProvider_CPU();
+        }
 
         // Bind the same tensor memory for every frame. A runner belongs to one pipeline worker.
         var session = new InferenceSession(modelPath, sessionOptions);
@@ -51,24 +74,33 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             var tensor = new DenseTensor<float>([1, dimensions[1], dimensions[2], dimensions[3]]);
             input = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance,
                 tensor.Buffer, [1, dimensions[1], dimensions[2], dimensions[3]]);
-            // Both bundled models have a symbolic batch dimension and a fixed number of values.
-            // Request a runtime-sized output below for models with a dynamic expression count.
+            // Request a runtime-sized output for models with a dynamic expression count.
             var shape = outputInfo.Value.Dimensions;
             if (shape.Length == 2 && shape[0] is -1 or 1 && shape[1] > 0)
                 output = OrtValue.CreateAllocatedTensorValue(OrtAllocator.DefaultInstance,
                     TensorElementType.Float, [1, shape[1]]);
             runOptions = new RunOptions();
+            string[] inputNames = [inputInfo.Key];
+            string[] outputNames = [outputInfo.Key];
+            OrtValue[] inputs = [input];
+            OrtValue[] outputs = output == null ? [] : [output];
+
+            // Pay first-run kernel and buffer setup costs on the model loader thread.
+            // A failed warm-up must leave the current session usable during a reload.
+            if (output != null)
+                session.Run(runOptions, inputNames, inputs, outputNames, outputs);
 
             Dispose();
             _session = session;
             _runOptions = runOptions;
-            _inputNames = [inputInfo.Key];
-            _outputNames = [outputInfo.Key];
-            _inputs = [input];
-            _outputs = output == null ? [] : [output];
+            _inputNames = inputNames;
+            _outputNames = outputNames;
+            _inputs = inputs;
+            _outputs = outputs;
             InputTensor = tensor;
             InputSize = new Size(dimensions[3], dimensions[2]);
             OutputSize = 0;
+            ExecutionProvider = provider;
         }
         catch
         {
@@ -79,15 +111,13 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             throw;
         }
 
-        _logger.LogInformation("{} initialization finished", modelPath);
+        _logger.LogInformation("Initialized {ModelPath} with {Provider}", modelPath, provider);
     }
 
     /// <summary>
     /// Per-platform hardware accel. detection/activation
     /// </summary>
-    /// <param name="sessionOptions"></param>
-    /// <param name="modelName"></param>
-    private void ConfigurePlatformSpecificGpu(SessionOptions sessionOptions, string modelName)
+    private string ConfigurePlatformSpecificGpu(SessionOptions sessionOptions)
     {
         // "The Android Neural Networks API (NNAPI) is an Android C API designed for
         // running computationally intensive operations for machine learning on Android devices."
@@ -97,8 +127,7 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             !OperatingSystem.IsAndroidVersionAtLeast(15)) // At most 15
         {
             sessionOptions.AppendExecutionProvider_Nnapi();
-            _logger.LogInformation("Initialized ExecutionProvider: nnAPI for {ModelName}", modelName);
-            return;
+            return "nnAPI";
         }
 
         if (OperatingSystem.IsIOS() ||
@@ -108,22 +137,26 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             OperatingSystem.IsTvOS())
         {
             sessionOptions.AppendExecutionProvider_CoreML();
-            _logger.LogInformation("Initialized ExecutionProvider: CoreML for {ModelName}", modelName);
-            return;
+            return "CoreML";
         }
 
         if (OperatingSystem.IsWindows())
         {
+            // DirectML uses a sequential graph and its own memory planning. Briefly
+            // spin for GPU completion to avoid waking the worker for each small readback.
+            sessionOptions.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
+            sessionOptions.EnableMemoryPattern = false;
+            sessionOptions.AddSessionConfigEntry("ep.dml.enable_cpu_sync_spinning", "1");
             // If DirectML is supported on the user's system, try using it first.
             // This has support for both AMD and Nvidia GPUs, and uses less memory in my testing
             try
             {
                 sessionOptions.AppendExecutionProvider_DML();
-                _logger.LogInformation("Initialized ExecutionProvider: DirectML for {ModelName}", modelName);
-                return;
+                return "DirectML";
             }
             catch (Exception)
             {
+                sessionOptions.EnableMemoryPattern = true;
                 _logger.LogWarning("Failed to create DML Execution Provider on Windows. Falling back to CUDA...");
             }
         }
@@ -134,8 +167,7 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         try
         {
             sessionOptions.AppendExecutionProvider_CUDA();
-            _logger.LogInformation("Initialized ExecutionProvider: CUDA for {ModelName}", modelName);
-            return;
+            return "CUDA";
         }
         catch (Exception)
         {
@@ -147,8 +179,7 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         try
         {
             sessionOptions.AppendExecutionProvider_MIGraphX();
-            _logger.LogInformation("Initialized ExecutionProvider: MIGraphX for {ModelName}", modelName);
-            return;
+            return "MIGraphX";
         }
         catch (Exception)
         {
@@ -159,8 +190,7 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         try
         {
             sessionOptions.AppendExecutionProvider_OpenVINO();
-            _logger.LogInformation("Initialized ExecutionProvider: OpenVINO for {ModelName}", modelName);
-            return;
+            return "OpenVINO";
         }
         catch (Exception)
         {
@@ -169,13 +199,10 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
 
         _logger.LogWarning("No GPU acceleration will be applied.");
         sessionOptions.AppendExecutionProvider_CPU();
+        return "CPU";
     }
 
-    /// <summary>
-    /// Make our SessionOptions *fancy*
-    /// </summary>
-    /// <returns></returns>
-    private SessionOptions SetupSessionOptions()
+    private static SessionOptions SetupSessionOptions(bool isEyeModel)
     {
         // Random environment variable(s) to speed up webcam opening on the MSMF backend.
         // https://github.com/opencv/opencv/issues/17687
@@ -184,6 +211,10 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
 
         // Setup inference backend
         var sessionOptions = new SessionOptions();
+        // The eye export names its symbolic batch dimension "batch_size". The four
+        // temporal samples are channels of a single input, never separate batch items.
+        if (isEyeModel)
+            sessionOptions.AddFreeDimensionOverrideByName("batch_size", 1);
         sessionOptions.InterOpNumThreads = 1;
         sessionOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
         if (Utils.IsSupportedDesktopOS)

@@ -24,7 +24,7 @@ public class EyeProcessingPipelineTest
             builder.SetMinimumLevel(LogLevel.Debug);
         });
         var eyeInference = new DefaultInferenceRunner(loggerFactory);
-        eyeInference.Setup("eyeModel.onnx", false);
+        eyeInference.Setup("eyeModel.onnx", false, isEyeModel: true);
 
         var cameraSource = new Moq.Mock<IVideoSource>();
         cameraSource.Setup(source => source.GetFrame(null)).Returns(new Mat(eyeInference.InputSize.Height, eyeInference.InputSize.Width, MatType.CV_8UC1, new Scalar(150)));

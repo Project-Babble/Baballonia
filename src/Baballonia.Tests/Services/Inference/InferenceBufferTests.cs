@@ -58,7 +58,7 @@ public class InferenceBufferTests
     public void ReusedBindingsMatchCpuInferenceAndPublishIndependentSnapshots(string model, int count)
     {
         using var runner = new DefaultInferenceRunner(NullLoggerFactory.Instance);
-        runner.Setup(model, false);
+        runner.Setup(model, false, isEyeModel: count == Utils.EyeRawExpressions);
         using var reference = new InferenceSession(model);
         var input = NamedOnnxValue.CreateFromTensor(reference.InputMetadata.Keys.First(), runner.InputTensor);
         runner.InputTensor.Buffer.Span.Fill(0.5f);

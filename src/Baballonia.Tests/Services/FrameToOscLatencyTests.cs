@@ -94,7 +94,8 @@ public class FrameToOscLatencyTests
         var input = new SingleCameraSource(NullLogger.Instance, camera, camera.Source);
         Assert.IsTrue(input.Start());
         var runner = new DefaultInferenceRunner(NullLoggerFactory.Instance);
-        runner.Setup(Path.Combine(AppContext.BaseDirectory, "faceModel.onnx"), useGpu: false);
+        runner.Setup(Path.Combine(AppContext.BaseDirectory, "faceModel.onnx"),
+            useGpu: Environment.GetEnvironmentVariable("BABALLONIA_BENCH_GPU") == "1");
         var faceBus = new FacePipelineEventBus();
         var eyeBus = new EyePipelineEventBus();
         var face = new FaceProcessingPipeline(faceBus)
@@ -148,7 +149,7 @@ public class FrameToOscLatencyTests
                 }
                 CheckFrame(packets, sizes);
             }
-            Console.WriteLine($"SDK to loopback OSC, CPU face ONNX, 640x480 BGR, {samples} frames after {warmups} warmups");
+            Console.WriteLine($"SDK to loopback OSC, {runner.ExecutionProvider} face ONNX, 640x480 BGR, {samples} frames after {warmups} warmups");
             Report("First channel", first);
             Report("All channels", complete);
         }
