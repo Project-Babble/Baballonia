@@ -1,5 +1,6 @@
 ﻿using Baballonia.Assets;
 using Baballonia.Contracts;
+using Baballonia.Desktop.Calibration.FaceCapture;
 using Baballonia.Helpers;
 using Baballonia.Services;
 using Microsoft.Extensions.Logging;
@@ -19,9 +20,14 @@ public class OverlayTrainerService(
     ILocalSettingsService localSettingsService,
     EyePipelineManager eyePipelineManager,
     EyeCalibration eyeCalibration,
-    DataUploaderService dataUploaderService)
+    DataUploaderService dataUploaderService,
+    IFacePipelineEventBus facePipelineEventBus,
+    IEyePipelineEventBus eyePipelineEventBus)
     : IVROverlay
 {
+    // "Share eye/face data" in the app settings; covers both eye calibration and face capture uploads
+    private const string ShareDataSetting = "AppSettings_ShareEyeData";
+    private static readonly TimeSpan CameraCheckTimeout = TimeSpan.FromSeconds(3);
 
     private const int OverlayPort = 2425;
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(30);
@@ -39,6 +45,22 @@ public class OverlayTrainerService(
     public async Task<(bool success, string status)> EyeTrackingCalibrationRequested(
         CalibrationRoutine.Routines routine)
     {
+        var capture = routine switch
+        {
+            CalibrationRoutine.Routines.FaceMouthCapture => FaceCaptureRoutines.Mouth,
+            CalibrationRoutine.Routines.FaceEyeBrowCapture => FaceCaptureRoutines.EyeBrow,
+            _ => null
+        };
+        if (capture != null)
+        {
+            if (!localSettingsService.ReadSetting<bool>(ShareDataSetting))
+                return (false, Resources.Home_Face_Capture_Sharing_Disabled);
+
+            if (!await FaceCaptureRecorder.WaitForFrameAsync(capture.Source, facePipelineEventBus,
+                    eyePipelineEventBus, CameraCheckTimeout))
+                return (false, Resources.Home_Face_Capture_Camera_Not_Running);
+        }
+
         if (!overlayProgram.CanStart())
         {
             return (false, Resources.Aero_Overlay_NotFound);
@@ -101,45 +123,27 @@ public class OverlayTrainerService(
 
             await Task.Delay(PostConnectSettle, overlayGone.Token);
 
-            var steps = routine switch
+            (bool success, string status) result = (true, string.Empty);
+            if (capture != null)
             {
-                CalibrationRoutine.Routines.BasicCalibration => eyeCalibration.BasicAllCalibration(),
-                CalibrationRoutine.Routines.BasicCalibrationNoTutorial => eyeCalibration.BasicAllCalibrationQuick(),
-                CalibrationRoutine.Routines.GazeOnly => eyeCalibration.GazeCalibration(),
-                CalibrationRoutine.Routines.BlinkOnly => eyeCalibration.BlinkCalibration(),
-                _ => eyeCalibration.BasicAllCalibration()
-            };
-            foreach (var calibrationStep in steps)
-            {
-                logger.LogInformation("Calibration step: {Step}", calibrationStep.Name);
-                await calibrationStep.ExecuteAsync(messageDispatcher, overlayGone.Token);
+                result = await RunFaceCaptureAsync(capture, messageDispatcher, overlayGone.Token);
+                if (!result.success) return result;
             }
-
-            var srcPath = Path.Combine(Utils.ModelDataDirectory, "tuned_temporal_eye_tracking_latest.onnx");
-            var destPath = Path.Combine(Utils.ModelsDirectory,
-                $"tuned_temporal_eye_tracking_{DateTime.Now:yyyyMMdd_HHmmss}.onnx");
-
-            File.Move(srcPath, destPath);
-
-            localSettingsService.SaveSetting("EyeHome_EyeModel", destPath);
-            await eyePipelineManager.LoadInferenceAsync();
-
-            if (localSettingsService.ReadSetting<bool>("AppSettings_ShareEyeData"))
+            else
             {
-                var userCal = Path.Combine(Utils.ModelDataDirectory, "user_cal.bin");
-                await dataUploaderService.UploadDataAsync(userCal);
+                await RunEyeCalibrationAsync(routine, messageDispatcher, overlayGone.Token);
             }
 
             try
             {
-                await overlayProgram.WaitForExitAsync().WaitAsync(ExitTimeout);
+                await exitWatch.WaitAsync(ExitTimeout);
             }
             catch (TimeoutException)
             {
                 logger.LogWarning("Calibration overlay did not exit after calibration finished; stopping it");
             }
 
-            return (true, string.Empty);
+            return result;
         }
         catch (OperationCanceledException) when (overlayGone.IsCancellationRequested)
         {
@@ -148,7 +152,7 @@ public class OverlayTrainerService(
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Eye calibration failed");
+            logger.LogError(ex, "Overlay routine {Routine} failed", routine);
             return (false, ex.Message);
         }
         finally
@@ -167,6 +171,97 @@ public class OverlayTrainerService(
                 catch (OperationCanceledException) { }
             }
         }
+    }
+
+    private async Task RunEyeCalibrationAsync(CalibrationRoutine.Routines routine,
+        OverlayMessageDispatcher messageDispatcher, CancellationToken ct)
+    {
+        var steps = routine switch
+        {
+            CalibrationRoutine.Routines.BasicCalibration => eyeCalibration.BasicAllCalibration(),
+            CalibrationRoutine.Routines.BasicCalibrationNoTutorial => eyeCalibration.BasicAllCalibrationQuick(),
+            CalibrationRoutine.Routines.GazeOnly => eyeCalibration.GazeCalibration(),
+            CalibrationRoutine.Routines.BlinkOnly => eyeCalibration.BlinkCalibration(),
+            _ => eyeCalibration.BasicAllCalibration()
+        };
+        foreach (var calibrationStep in steps)
+        {
+            logger.LogInformation("Calibration step: {Step}", calibrationStep.Name);
+            await calibrationStep.ExecuteAsync(messageDispatcher, ct);
+        }
+
+        var srcPath = Path.Combine(Utils.ModelDataDirectory, "tuned_temporal_eye_tracking_latest.onnx");
+        var destPath = Path.Combine(Utils.ModelsDirectory,
+            $"tuned_temporal_eye_tracking_{DateTime.Now:yyyyMMdd_HHmmss}.onnx");
+
+        File.Move(srcPath, destPath);
+
+        localSettingsService.SaveSetting("EyeHome_EyeModel", destPath);
+        await eyePipelineManager.LoadInferenceAsync();
+
+        if (localSettingsService.ReadSetting<bool>(ShareDataSetting))
+        {
+            var userCal = Path.Combine(Utils.ModelDataDirectory, "user_cal.bin");
+            await dataUploaderService.UploadDataAsync(userCal);
+        }
+    }
+
+    private async Task<(bool success, string status)> RunFaceCaptureAsync(FaceCaptureRoutineDefinition routine,
+        OverlayMessageDispatcher messageDispatcher, CancellationToken ct)
+    {
+        // The upload prefixes the user id and a timestamp; the session id pairs the bin with its manifest
+        var sessionId = Guid.NewGuid().ToString("N")[..12];
+        var baseName = $"face_guided_{routine.Name}_{sessionId}";
+        var binPath = Path.Combine(Utils.ModelDataDirectory, baseName + ".bin");
+        var manifestPath = Path.Combine(Utils.ModelDataDirectory, baseName + ".json");
+
+        var recorder = new FaceCaptureRecorder(routine.Source, binPath, facePipelineEventBus, eyePipelineEventBus);
+        var session = new FaceCaptureSession(routine, recorder, sessionId);
+        try
+        {
+            await session.RunAsync(messageDispatcher, ct);
+        }
+        catch (Exception e)
+        {
+            logger.LogWarning(e, "Face capture '{Routine}' did not finish", routine.Name);
+            File.Delete(binPath);
+            return (false, e is OverlayUnresponsiveException
+                ? Resources.Home_Face_Capture_Overlay_Unresponsive
+                : Resources.Home_Face_Capture_Interrupted);
+        }
+
+        if (recorder.FrameCount == 0)
+        {
+            File.Delete(binPath);
+            return (false, Resources.Home_Face_Capture_Camera_Not_Running);
+        }
+
+        // A guided session can take several minutes. Respect changes to sharing during capture.
+        if (!localSettingsService.ReadSetting<bool>(ShareDataSetting))
+        {
+            File.Delete(binPath);
+            return (false, Resources.Home_Face_Capture_Sharing_Disabled);
+        }
+
+        session.WriteManifest(manifestPath);
+
+        try
+        {
+            await dataUploaderService.UploadDataAsync(binPath);
+            await dataUploaderService.UploadDataAsync(manifestPath);
+        }
+        catch (Exception e)
+        {
+            // Keep the files so the capture isn't lost
+            logger.LogError(e, "Failed to upload face capture {BinPath}", binPath);
+            return (false, e.Message);
+        }
+
+        logger.LogInformation("Uploaded face capture '{Routine}' ({Frames} frames)", routine.Name, recorder.FrameCount);
+        File.Delete(binPath);
+        File.Delete(manifestPath);
+
+        return (true, Resources.Home_Face_Capture_Uploaded);
     }
 
     private void TryDispose(IDisposable? disposable)

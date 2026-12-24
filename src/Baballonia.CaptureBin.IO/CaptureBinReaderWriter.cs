@@ -57,22 +57,32 @@ public static class CaptureBin
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(frames);
         if (!stream.CanWrite) throw new ArgumentException(@"Stream not writable", nameof(stream));
-        Span<byte> headerBytes = stackalloc byte[HeaderSize];
 
         foreach (var f in frames)
-        {
-            var header = f.Header;
-            header.JpegDataLeftLength = (uint)(f.LeftJpeg?.Length ?? 0);
-            header.JpegDataRightLength = (uint)(f.RightJpeg?.Length ?? 0);
+            WriteFrame(stream, f);
+    }
 
-            MemoryMarshal.Write(headerBytes, in header);
-            stream.Write(headerBytes);
+    /// <summary>
+    /// Append a single frame record to a writable stream. Lets long captures stream to disk
+    /// instead of holding every frame in memory.
+    /// </summary>
+    public static void WriteFrame(Stream stream, Frame f)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(f);
+        Span<byte> headerBytes = stackalloc byte[HeaderSize];
 
-            if (header.JpegDataLeftLength > 0 && f.LeftJpeg != null)
-                stream.Write(f.LeftJpeg, 0, f.LeftJpeg.Length);
-            if (header.JpegDataRightLength > 0 && f.RightJpeg != null)
-                stream.Write(f.RightJpeg, 0, f.RightJpeg.Length);
-        }
+        var header = f.Header;
+        header.JpegDataLeftLength = (uint)(f.LeftJpeg?.Length ?? 0);
+        header.JpegDataRightLength = (uint)(f.RightJpeg?.Length ?? 0);
+
+        MemoryMarshal.Write(headerBytes, in header);
+        stream.Write(headerBytes);
+
+        if (header.JpegDataLeftLength > 0 && f.LeftJpeg != null)
+            stream.Write(f.LeftJpeg, 0, f.LeftJpeg.Length);
+        if (header.JpegDataRightLength > 0 && f.RightJpeg != null)
+            stream.Write(f.RightJpeg, 0, f.RightJpeg.Length);
     }
 
     /// <summary>
