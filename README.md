@@ -34,21 +34,19 @@ To get started, follow the [quickstart guide on our documentation page](https://
 
 ### VRChat
 
-#### VRCFaceTracking
+Open **Apps** and choose the output that matches your setup.
 
-To use Baballonia with VRChat, you will need to use VRCFaceTracking with the `VRCFT-Babble` module.
+- **Bundled VRCFaceTracking** sends avatar parameters directly to VRChat. Close the standalone VRCFaceTracking app first to avoid competing for OSC ports.
+- **VRChat native eye and face tracking** lets you enable eye and face output independently. Avatar support varies.
+- **Output to other apps** works with the standalone VRCFaceTracking app and other OSC consumers. The default output port is 8888.
+
+#### Standalone VRCFaceTracking
 
 1. Download and install the latest version of VRCFaceTracking from [Steam](https://store.steampowered.com/app/3329480/VRCFaceTracking/).
 1. Install the `VRCFT-Babble` module within VRCFaceTracking.
-1. Use Baballonia to set the module mode (eyes, face or both). Restart VRCFaceTracking to see your changes.
+1. In Baballonia, select **Output to other apps** and set the module mode (eyes, face or both). Restart VRCFaceTracking if your version requires it.
 
 More information can be found on the [VRCFT Docs](https://docs.vrcft.io/docs/vrcft-software/vrcft\#module-registry)
-
-#### VRC Native Eyelook
-
-Alternatively, Baballonia also supports [VRC Native Eyelook](https://docs.vrchat.com/docs/osc-eye-tracking).
-
-While this doesn't support lower face tracking, it supports (almost) all VRChat Avatars.
 
 ### Resonite 
 
@@ -84,15 +82,19 @@ Baballonia supports many kinds of hardware for eye and face tracking:
 
 ### Baballonia.Desktop
 
+1. Run `git submodule update --init --recursive` to fetch the pinned dependencies, including VRCFaceTracking.Core and its SDK.
 1. Run the associated ``download_dependencies`` script for your given platform (``.ps1`` on Windows, ``.sh`` on Linux).
 2. If you are using an IDE, disable these projects:
 - `VRCFaceTracking`
-- `VRCFaceTracking.Core`
-- `VRCFaceTracking.SDK`
 - `VRCFaceTracking.Baballonia`
 - `Baballonia.iOS`
 - `Baballonia.Android`
 3. Run ``dotnet build`` inside the ``src/Baballonia.Desktop`` directory, or build with your IDE
+
+#### Measuring tracking latency
+
+From the repository root, run `dotnet test src/Baballonia.Tests -c Release --filter FullyQualifiedName~FrameToOscLatencyTests --logger "console;verbosity=detailed"`.
+The test sends synthetic 640×480 frames through the capture SDK, CPU face model, filter and OSC sender. It measures the first packet and all 45 channels on localhost after warm-up. The timings exclude sensor exposure, camera transport, decoding and avatar rendering.
 
 #### Publishing
 
