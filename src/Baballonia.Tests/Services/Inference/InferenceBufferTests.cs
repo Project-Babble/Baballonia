@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Text.Json;
 using Baballonia.Services;
 using Baballonia.Services.Inference;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -13,6 +14,28 @@ namespace Baballonia.Tests.Services.Inference;
 [TestClass]
 public class InferenceBufferTests
 {
+    [TestMethod]
+    public void BundledFaceModelMatchesOscOrderAndHandlesFlatFrames()
+    {
+        using var session = new InferenceSession("faceModel.onnx");
+        var input = session.InputMetadata.Single();
+        CollectionAssert.AreEqual(new[] { 1, 1, 240, 240 }, input.Value.Dimensions);
+        var names = session.ModelMetadata.CustomMetadataMap["blendshape_names"];
+        CollectionAssert.AreEqual(ParameterSenderService.FaceExpressionMap.Keys.ToArray(),
+            JsonSerializer.Deserialize<string[]>(names));
+
+        var frame = new DenseTensor<float>(input.Value.Dimensions);
+        foreach (var level in new[] { 0f, 0.5f, 1f })
+        {
+            frame.Buffer.Span.Fill(level);
+            using var result = session.Run(new[] { NamedOnnxValue.CreateFromTensor(input.Key, frame) });
+            var weights = result.Single().AsEnumerable<float>().ToArray();
+            Assert.AreEqual(Utils.FaceRawExpressions, weights.Length);
+            Assert.IsTrue(weights.All(value => value is >= 0 and <= 1));
+            Assert.IsTrue(weights.Skip(38).All(value => value == 0f));
+        }
+    }
+
     [TestMethod]
     public void EyePlanesMatchInterleavedConversionAndKeepChannelOrder()
     {
