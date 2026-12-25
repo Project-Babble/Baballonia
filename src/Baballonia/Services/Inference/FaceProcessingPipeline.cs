@@ -23,6 +23,9 @@ public class FaceProcessingPipeline(IFacePipelineEventBus facePipelineEventBus) 
         if (!cropFirst)
             facePipelineEventBus.Publish(new FacePipelineEvents.NewFrameEvent(frame));
 
+        // Crop and scale once, directly to the active face model's input resolution.
+        if (ImageTransformer is ImageTransformer transformer && InferenceService is DefaultInferenceRunner runner)
+            transformer.TargetSize = runner.InputSize;
         using var transformed = ImageTransformer?.Apply(frame);
         if (transformed == null)
             return null;
