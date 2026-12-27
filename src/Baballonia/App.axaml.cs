@@ -229,9 +229,9 @@ public partial class App : Application
         _ = Ioc.Default.GetService<ICalibrationService>();
 
         Assembly assembly = Assembly.GetExecutingAssembly();
-        Version version = assembly.GetName().Version!;
+        string version = Utils.GetAppVersion(assembly);
         var logger = Ioc.Default.GetService<ILogger<MainWindow>>();
-        logger?.LogInformation($"Baballonia version {version} starting...");
+        logger?.LogInformation("Baballonia version {Version} starting...", version);
 
         Task.Run(async () => await _host.StartAsync());
 

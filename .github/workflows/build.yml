@@ -97,9 +97,23 @@ jobs:
       #    dotnet tool install -g vpk
 
       - name: Run publish
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version-number }}
         run: |
+          VERSION_ARGS=()
+          if [ -n "$VERSION_INPUT" ]; then
+            INFO_VER="${VERSION_INPUT#v}"
+            NUMERIC_VER="$(printf '%s' "$INFO_VER" | grep -oE '^[0-9]+(\.[0-9]+){0,3}' || true)"
+            if [ -n "$NUMERIC_VER" ]; then
+              IFS='.' read -ra PARTS <<< "$NUMERIC_VER"
+              while [ "${#PARTS[@]}" -lt 4 ]; do PARTS+=("0"); done
+              NUMERIC_VER="${PARTS[0]}.${PARTS[1]}.${PARTS[2]}.${PARTS[3]}"
+              VERSION_ARGS+=("-p:BaballoniaVersion=$NUMERIC_VER")
+            fi
+            VERSION_ARGS+=("-p:BaballoniaInformationalVersion=$INFO_VER")
+          fi
           cd src/Baballonia.Desktop
-          dotnet publish -r ${{ matrix.arch }} -c Release --self-contained -f net10.0
+          dotnet publish -r ${{ matrix.arch }} -c Release --self-contained -f net10.0 "${VERSION_ARGS[@]}"
           cd "bin/Release/net10.0/${{ matrix.arch }}/publish"
           tar -cJf ./../../../../${{ matrix.result }} *
 
@@ -140,9 +154,23 @@ jobs:
         run: ./download_dependencies.ps1
 
       - name: Build project
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version-number }}
         run: |
+          VERSION_ARGS=()
+          if [ -n "$VERSION_INPUT" ]; then
+            INFO_VER="${VERSION_INPUT#v}"
+            NUMERIC_VER="$(printf '%s' "$INFO_VER" | grep -oE '^[0-9]+(\.[0-9]+){0,3}' || true)"
+            if [ -n "$NUMERIC_VER" ]; then
+              IFS='.' read -ra PARTS <<< "$NUMERIC_VER"
+              while [ "${#PARTS[@]}" -lt 4 ]; do PARTS+=("0"); done
+              NUMERIC_VER="${PARTS[0]}.${PARTS[1]}.${PARTS[2]}.${PARTS[3]}"
+              VERSION_ARGS+=("-p:BaballoniaVersion=$NUMERIC_VER")
+            fi
+            VERSION_ARGS+=("-p:BaballoniaInformationalVersion=$INFO_VER")
+          fi
           cd src/Baballonia.Desktop
-          dotnet publish -r win-x64 -c Release --self-contained -f net10.0
+          dotnet publish -r win-x64 -c Release --self-contained -f net10.0 "${VERSION_ARGS[@]}"
           cd "bin/Release/net10.0/win-x64/publish"
           tar -cJf ./../../../../Baballonia.win.tar.xz *
 

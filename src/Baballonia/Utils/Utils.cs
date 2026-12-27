@@ -79,6 +79,25 @@ public static class Utils
         "VRCFaceTracking",
         "CustomLibs");
 
+    public static string GetAppVersion(Assembly? assembly = null)
+    {
+        var target = assembly ?? typeof(Utils).Assembly;
+        var informational = target
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(informational))
+        {
+            var plusIndex = informational.IndexOf('+');
+            if (plusIndex >= 0)
+                informational = informational[..plusIndex];
+            informational = informational.Trim().TrimStart('v', 'V');
+            if (!string.IsNullOrEmpty(informational))
+                return informational;
+        }
+
+        return target.GetName().Version?.ToString() ?? "unknown";
+    }
+
     public static void ExtractEmbeddedResource(Assembly assembly, string resourceName, string file, bool overwrite = false)
     {
         // Extract the embedded model if it isn't already present

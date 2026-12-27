@@ -8,8 +8,10 @@
         <ApplicationIcon>Assets\IconOpaque.ico</ApplicationIcon>
         <Company>Paradigm Reality Enhancement Labs</Company>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-        <AssemblyVersion></AssemblyVersion>
-        <FileVersion></FileVersion>
+        <Version>$(BaballoniaVersion)</Version>
+        <AssemblyVersion>$(BaballoniaVersion)</AssemblyVersion>
+        <FileVersion>$(BaballoniaVersion)</FileVersion>
+        <InformationalVersion>$(BaballoniaInformationalVersion)</InformationalVersion>
     </PropertyGroup>
 
     <PropertyGroup>

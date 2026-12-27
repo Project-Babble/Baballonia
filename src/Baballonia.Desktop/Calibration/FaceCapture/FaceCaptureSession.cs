@@ -228,7 +228,7 @@ public sealed class FaceCaptureSession(
             FrameLayout = routine.Source == FaceCaptureSource.FaceCamera
                 ? new FrameLayoutRecord { Left = "face_raw", Right = "face_transformed" }
                 : new FrameLayoutRecord { Left = "left_eye", Right = "right_eye" },
-            AppVersion = Assembly.GetEntryAssembly()?.GetName().Version?.ToString() ?? "unknown",
+            AppVersion = Utils.GetAppVersion(Assembly.GetEntryAssembly()),
             StartedUtc = _started,
             FinishedUtc = DateTimeOffset.UtcNow,
             BinFile = Path.GetFileName(recorder.BinPath),

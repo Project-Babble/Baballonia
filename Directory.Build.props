@@ -3,5 +3,8 @@
     <Nullable>enable</Nullable>
     <AvaloniaVersion>11.0.10</AvaloniaVersion>
     <MvvmToolkitEnableINotifyPropertyChangingSupport>false</MvvmToolkitEnableINotifyPropertyChangingSupport>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <BaballoniaVersion Condition="'$(BaballoniaVersion)' == ''">1.2.0.0</BaballoniaVersion>
+    <BaballoniaInformationalVersion Condition="'$(BaballoniaInformationalVersion)' == ''">$(BaballoniaVersion)</BaballoniaInformationalVersion>
   </PropertyGroup>
 </Project>
