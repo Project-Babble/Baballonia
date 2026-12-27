@@ -200,7 +200,8 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             _preview?.Dispose();
             _preview = visible
                 ? new CameraPreview(_previewEvents, Camera, IsCropMode, PresentPreview,
-                    static show => Dispatcher.UIThread.Post(show, DispatcherPriority.Background))
+                    static show => Dispatcher.UIThread.Post(show, DispatcherPriority.Background),
+                    usePlanarEyeEvents: true)
                 : null;
 
             // Keep the displayed image for layout when scrolling back. The other
@@ -233,14 +234,14 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
         private void PresentPreview(Mat image)
         {
+            if (image.Empty()) return;
             var size = new PixelSize(image.Width, image.Height);
             var type = image.Type();
-            if (type != MatType.CV_8UC1 && type != MatType.CV_8UC3) return;
-            var format = type == MatType.CV_8UC3 ? PixelFormats.Bgr24 : PixelFormats.Gray8;
-            if (_backBuffer == null || _backBuffer.PixelSize != size || _backBuffer.Format != format)
+            if (type != MatType.CV_8UC1 && type != MatType.CV_8UC3 && type != MatType.CV_8UC4) return;
+            if (_backBuffer == null || _backBuffer.PixelSize != size || _backBuffer.Format != PixelFormats.Bgra8888)
             {
                 _backBuffer?.Dispose();
-                _backBuffer = new WriteableBitmap(size, new Vector(96, 96), format, AlphaFormat.Opaque);
+                _backBuffer = new WriteableBitmap(size, new Vector(96, 96), PixelFormats.Bgra8888, AlphaFormat.Opaque);
             }
 
             // Tracking previews have already been cropped and resized for the model.
@@ -252,9 +253,14 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
 
             using (var buffer = _backBuffer.Lock())
             {
-                // Framebuffer rows may be padded even if the camera snapshot is contiguous.
-                using var target = Mat.FromPixelData(size.Height, size.Width, type, buffer.Address, buffer.RowBytes);
-                image.CopyTo(target);
+                // Write native Bgra8888 directly so Avalonia.Skia skips per-frame transcoding.
+                using var target = Mat.FromPixelData(size.Height, size.Width, MatType.CV_8UC4, buffer.Address, buffer.RowBytes);
+                if (type == MatType.CV_8UC1)
+                    Cv2.CvtColor(image, target, ColorConversionCodes.GRAY2BGRA);
+                else if (type == MatType.CV_8UC3)
+                    Cv2.CvtColor(image, target, ColorConversionCodes.BGR2BGRA);
+                else
+                    image.CopyTo(target);
             }
 
             var previous = Bitmap;
@@ -295,7 +301,12 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         partial void OnGammaChanged(float value)
         {
             // If the slider is close enough to 1, then we treat it as 1
-            Gamma = Math.Abs(value - 1) > 0.1f ? value : 1f;
+            var snapped = Math.Abs(value - 1) > 0.1f ? value : 1f;
+            if (snapped != value)
+            {
+                Gamma = snapped;
+                return;
+            }
             Save();
         }
 
@@ -318,15 +329,6 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             OnCropUpdated();
         }
     }
-
-    // Necessary evil to store some globals that don't really have place to go :( _sob_
-    private static bool _hasPerformedFirstTimeSetup = false;
-
-    private int _messagesRecvd;
-    [ObservableProperty] private string _messagesInPerSecCount;
-
-    private int _messagesSent;
-    [ObservableProperty] private string _messagesOutPerSecCount;
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(RequestVRCalibrationCommand))]
@@ -352,6 +354,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
     private readonly ILocalSettingsService _localSettings;
     private readonly ILogger<HomePageViewModel> _logger;
     private readonly IPlatformConnector _platformConnector;
+    private readonly ICalibrationService? _calibrationService;
 
     public CalibrationRoutine.Routines RequestedVRCalibration = CalibrationRoutine.Map["BasicCalibration"];
 
@@ -364,7 +367,8 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         ILocalSettingsService localSettings,
         ILogger<HomePageViewModel> logger,
         DropOverlayService dropOverlayService,
-        IPlatformConnector platformConnector)
+        IPlatformConnector platformConnector,
+        ICalibrationService? calibrationService = null)
     {
         _facePipelineManager = facePipelineManager;
         _eyePipelineManager = eyePipelineManager;
@@ -376,11 +380,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         _logger = logger;
         _dropOverlayService = dropOverlayService;
         _platformConnector = platformConnector;
-
-        _localSettings.Load(this);
-
-        MessagesInPerSecCount = "0";
-        MessagesOutPerSecCount = "0";
+        _calibrationService = calibrationService;
 
         Initialize();
     }
@@ -727,7 +727,8 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             name = file.Name;
             var modelPath = file.TryGetLocalPath();
             if (modelPath == null) return (false, name);
-            await _eyePipelineManager.SelectModelAsync(modelPath);
+            var persistedPath = await _eyePipelineManager.SelectModelAndPersistAsync(modelPath);
+            _calibrationService?.SetActiveProfileEyeModel(persistedPath);
             return (true, name);
         }
         catch (OperationCanceledException) { return null; }
@@ -752,6 +753,10 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         FaceCamera.CamViewMode = CamViewMode.Tracking;
         LeftCamera.CamViewMode = CamViewMode.Tracking;
         RightCamera.CamViewMode = CamViewMode.Tracking;
+
+        FaceCamera.PropertyChanged -= CameraControllerModel_PropertyChanged;
+        LeftCamera.PropertyChanged -= CameraControllerModel_PropertyChanged;
+        RightCamera.PropertyChanged -= CameraControllerModel_PropertyChanged;
 
         _facePipelineEventBus.Unsubscribe<FacePipelineEvents.ExceptionEvent>(FacePipelineExceptionHandler);
         _eyePipelineEventBus.Unsubscribe<EyePipelineEvents.ExceptionEvent>(EyePipelineExceptionHandler);

@@ -71,6 +71,10 @@ public static class Utils
         ? Path.Combine(PersistentDataDirectory, "ModelData")
         : AppContext.BaseDirectory;
 
+    public static readonly string ProfilesDirectory = IsSupportedDesktopOS
+        ? Path.Combine(PersistentDataDirectory, "Profiles")
+        : AppContext.BaseDirectory;
+
     public static readonly string VrcftLibsDirectory = Path.Combine(AppDataDirectory,
         "VRCFaceTracking",
         "CustomLibs");

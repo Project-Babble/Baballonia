@@ -22,7 +22,8 @@ public class OverlayTrainerService(
     EyeCalibration eyeCalibration,
     DataUploaderService dataUploaderService,
     IFacePipelineEventBus facePipelineEventBus,
-    IEyePipelineEventBus eyePipelineEventBus)
+    IEyePipelineEventBus eyePipelineEventBus,
+    ICalibrationService? calibrationService = null)
     : IVROverlay
 {
     // "Share eye/face data" in the app settings; covers both eye calibration and face capture uploads
@@ -226,6 +227,7 @@ public class OverlayTrainerService(
         File.Move(srcPath, destPath);
 
         await eyePipelineManager.SelectModelAsync(destPath);
+        calibrationService?.SetActiveProfileEyeModel(destPath);
 
         if (localSettingsService.ReadSetting<bool>(ShareDataSetting))
         {

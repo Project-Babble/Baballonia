@@ -8,6 +8,7 @@
   xmlns:models="clr-namespace:Baballonia.Models"
   xmlns:twoRangeSlider="clr-namespace:Baballonia.Controls"
   xmlns:assets="clr-namespace:Baballonia.Assets"
+  xmlns:utils="clr-namespace:Baballonia"
   d:DesignHeight="450"
   d:DesignWidth="800"
   x:DataType="splitViewPane:CalibrationViewModel"
@@ -55,6 +56,92 @@
           <Button Command="{Binding ResetMaximumsCommand}" Content="{x:Static assets:Resources.Calibration_Reset_Maximums}" />
         </StackPanel>
       </StackPanel>
+
+      <!--  Calibration Profiles Card  -->
+      <Border
+        Margin="0,12,0,4"
+        Padding="16"
+        Background="{DynamicResource SystemChromeMediumLowColor}"
+        CornerRadius="8">
+        <StackPanel Spacing="12">
+          <StackPanel Spacing="2">
+            <TextBlock FontSize="16" FontWeight="SemiBold" Text="Calibration Profiles" />
+            <TextBlock
+              Opacity="0.8"
+              TextWrapping="Wrap"
+              Text="Save separate calibrations and eye models per avatar. Profiles persist across updates, and Generic Default is always available." />
+          </StackPanel>
+
+          <WrapPanel Orientation="Horizontal">
+            <ComboBox
+              MinWidth="220"
+              Margin="0,0,8,8"
+              ItemsSource="{Binding Profiles}"
+              SelectedItem="{Binding SelectedProfile, Mode=TwoWay}" />
+            <Button
+              Margin="0,0,8,8"
+              Command="{Binding BeginCreateProfileCommand}"
+              Content="New" />
+            <Button
+              Margin="0,0,8,8"
+              Command="{Binding DuplicateProfileCommand}"
+              Content="Duplicate" />
+            <Button
+              Margin="0,0,8,8"
+              Command="{Binding BeginRenameProfileCommand}"
+              Content="Rename" />
+            <Button
+              Margin="0,0,8,8"
+              Command="{Binding ResetToGenericDefaultCommand}"
+              Content="Reset to Generic Default" />
+            <Button
+              Margin="0,0,8,8"
+              Command="{Binding DeleteProfileCommand}"
+              Content="Delete" />
+          </WrapPanel>
+
+          <StackPanel
+            IsVisible="{Binding IsEditingProfileName}"
+            Orientation="Horizontal"
+            Spacing="8">
+            <TextBox
+              x:Name="ProfileNameTextBox"
+              MinWidth="220"
+              KeyDown="OnProfileNameKeyDown"
+              Text="{Binding ProfileNameInput, Mode=TwoWay}"
+              Watermark="{Binding ProfileNamePromptLabel}" />
+            <Button Command="{Binding ConfirmProfileNameCommand}" Content="Save" />
+            <Button Command="{Binding CancelProfileNameCommand}" Content="Cancel" />
+          </StackPanel>
+
+          <StackPanel
+            IsVisible="{x:Static utils:Utils.IsSupportedDesktopOS}"
+            Spacing="6">
+            <TextBlock FontWeight="SemiBold" Text="Profile Eye Model" />
+            <WrapPanel Orientation="Horizontal">
+              <ComboBox
+                MinWidth="280"
+                Margin="0,0,8,8"
+                ItemsSource="{Binding AvailableEyeModels}"
+                SelectedItem="{Binding SelectedEyeModel, Mode=TwoWay}" />
+              <Button
+                Margin="0,0,8,8"
+                Click="OnBrowseEyeModelClick"
+                Content="Browse..." />
+              <Button
+                Margin="0,0,8,8"
+                Command="{Binding UseGenericEyeModelCommand}"
+                Content="Use Generic Default" />
+            </WrapPanel>
+          </StackPanel>
+
+          <TextBlock
+            IsVisible="{Binding ProfileStatusMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+            Opacity="0.85"
+            TextWrapping="Wrap"
+            Text="{Binding ProfileStatusMessage}" />
+        </StackPanel>
+      </Border>
 
       <!--  Eye Expressions Expander  -->
       <Expander x:Name="EyeGroup" Margin="0,12,0,0" HorizontalAlignment="Stretch">

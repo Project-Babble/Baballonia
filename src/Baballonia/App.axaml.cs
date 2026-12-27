@@ -58,6 +58,8 @@ public partial class App : Application
         // Camera opening no longer depends on a model being loaded first.
         Environment.SetEnvironmentVariable("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0");
         Environment.SetEnvironmentVariable("OMP_NUM_THREADS", "1");
+        Environment.SetEnvironmentVariable("OPENCV_FOR_THREADS_NUM", "1");
+        try { OpenCvSharp.Cv2.SetNumThreads(1); } catch { }
 
         if (ConfigurePlatformServices == null)
             throw new ApplicationException("No platform services were provided provided");
@@ -83,14 +85,16 @@ public partial class App : Application
         var locator = new ViewLocator();
         DataTemplates.Add(locator);
 
-        var hostBuilder = Host.CreateDefaultBuilder().ConfigureServices((_, services) =>
+        var hostBuilder = new HostBuilder().ConfigureServices((_, services) =>
         {
             services.AddLogging(logging =>
             {
                 logging.ClearProviders();
                 logging.SetMinimumLevel(LogFileLogger.GetMinimumLogLevel());
+#if DEBUG
                 logging.AddDebug();
                 logging.AddConsole();
+#endif
                 logging.AddProvider(new OutputLogProvider(Dispatcher.UIThread));
                 logging.AddProvider(new LogFileProvider());
             });
@@ -126,11 +130,10 @@ public partial class App : Application
             services.AddSingleton<DfrSendService>();
             services.AddSingleton<VrchatSendService>();
             services.AddSingleton<INativeVrcftService, UnsupportedNativeVrcftService>();
-            services.AddTransient<OscQueryServiceWrapper>();
             services.AddSingleton<ParameterSenderService>();
             services.AddTransient<GithubService>();
             services.AddTransient<DataUploaderService>();
-            services.AddTransient<ICommandSenderFactory, CommandSenderFactory>();
+            services.AddSingleton<ICommandSenderFactory, CommandSenderFactory>();
             services.AddTransient<FirmwareService>();
             services.AddSingleton<IMainService, MainStandalone>();
             services.AddSingleton<ICalibrationService, CalibrationService>();
@@ -152,7 +155,6 @@ public partial class App : Application
 
             if (Utils.IsSupportedDesktopOS)
             {
-                services.AddSingleton<ICommandSenderFactory, CommandSenderFactory>();
                 services.AddSingleton<ICommandSender, SerialCommandSender>();
                 services.AddSingleton<OpenVRService>();
                 services.AddTransient<VrcViewModel>();
@@ -183,11 +185,13 @@ public partial class App : Application
 
         if (Utils.IsSupportedDesktopOS)
         {
+            EyePipelineManager.MigrateLegacyCalibrationFiles();
+
             var settingsLocation = Path.Combine(
                 Utils.PersistentDataDirectory,
                 LocalSettingsService.DefaultApplicationDataFolder,
                 LocalSettingsService.DefaultLocalSettingsFile);
-            if (!File.Exists(settingsLocation))
+            if (!File.Exists(settingsLocation) && !File.Exists(settingsLocation + ".bak"))
             {
                 // Create the settings file if it doesn't exist and copy the default settings file
                 var defaultSettings =
@@ -220,8 +224,9 @@ public partial class App : Application
         _host = hostBuilder.Build();
         Ioc.Default.ConfigureServices(_host.Services);
 
-        // Initialize settings
+        // Initialize settings and calibration profiles before cameras/UI start
         var localSettings = Ioc.Default.GetService<ILocalSettingsService>();
+        _ = Ioc.Default.GetService<ICalibrationService>();
 
         Assembly assembly = Assembly.GetExecutingAssembly();
         Version version = assembly.GetName().Version!;

@@ -6,16 +6,29 @@ using Baballonia.Services.Inference.VideoSources;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
 using System.Threading.Tasks;
 
 namespace Baballonia.Services;
+
+public sealed record EyeModelOption(string DisplayName, string Path, bool IsDefault)
+{
+    public override string ToString() => DisplayName;
+}
 
 /// <summary>
 /// This class should be the only place where direct Pipeline modifications happen
 /// </summary>
 public class EyePipelineManager
 {
+    public const string DefaultEyeModelName = "eyeModel.onnx";
+    public const string DefaultEyeModelDisplayName = "Generic Default (eyeModel.onnx)";
+    private const string EyeModelSettingKey = "EyeHome_EyeModel";
+
     private readonly ILogger<EyePipelineManager> _logger;
     private readonly EyeProcessingPipeline _pipeline;
     private readonly ILocalSettingsService _localSettings;
@@ -25,6 +38,10 @@ public class EyePipelineManager
 
     private string? _currentLeftAddress;
     private string? _currentRightAddress;
+    private string _activeEyeModelPath = DefaultEyeModelName;
+
+    public string ActiveEyeModelPath => _activeEyeModelPath;
+    public event Action<string>? EyeModelChanged;
 
     public EyePipelineManager(ILogger<EyePipelineManager> logger, EyeProcessingPipeline pipeline,
         ILocalSettingsService localSettings, InferenceFactory inferenceFactory,
@@ -54,9 +71,315 @@ public class EyePipelineManager
 
     public Task LoadInferenceAsync() => _model.ReloadAsync();
 
-    public Task SelectModelAsync(string modelPath) => _model.SelectAsync(
-        () => _inferenceFactory.Create(modelPath, isEyeModel: true),
-        () => _localSettings.SaveSetting("EyeHome_EyeModel", modelPath));
+    public Task SelectModelAsync(string modelPath) =>
+        SelectModelAsync(modelPath, persistToModelsDirectory: false);
+
+    public async Task<string> SelectModelAndPersistAsync(string modelPath)
+    {
+        var savedPath = modelPath;
+        await _model.SelectAsync(
+            () => _inferenceFactory.Create(modelPath, isEyeModel: true),
+            () =>
+            {
+                savedPath = CopyToPersistentModelsIfNeeded(modelPath, Utils.ModelsDirectory, AppContext.BaseDirectory);
+                _localSettings.SaveSetting(EyeModelSettingKey, savedPath);
+                _activeEyeModelPath = savedPath;
+            });
+        EyeModelChanged?.Invoke(savedPath);
+        return savedPath;
+    }
+
+    public async Task SelectModelAsync(string modelPath, bool persistToModelsDirectory)
+    {
+        if (persistToModelsDirectory)
+        {
+            await SelectModelAndPersistAsync(modelPath);
+            return;
+        }
+
+        await _model.SelectAsync(
+            () => _inferenceFactory.Create(modelPath, isEyeModel: true),
+            () =>
+            {
+                _localSettings.SaveSetting(EyeModelSettingKey, modelPath);
+                _activeEyeModelPath = modelPath;
+            });
+        EyeModelChanged?.Invoke(modelPath);
+    }
+
+    public async Task SelectDefaultModelAsync()
+    {
+        var bundled = Path.Combine(AppContext.BaseDirectory, DefaultEyeModelName);
+        await _model.SelectAsync(
+            () => _inferenceFactory.Create(bundled, isEyeModel: true),
+            () =>
+            {
+                _localSettings.SaveSetting(EyeModelSettingKey, DefaultEyeModelName);
+                _activeEyeModelPath = DefaultEyeModelName;
+            });
+        EyeModelChanged?.Invoke(DefaultEyeModelName);
+    }
+
+    public static bool IsDefaultModelPath(string? modelPath, string? baseDirectory = null)
+    {
+        if (string.IsNullOrWhiteSpace(modelPath))
+            return true;
+
+        var trimmed = modelPath.Trim();
+        if (string.Equals(trimmed, DefaultEyeModelName, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var bundled = Path.Combine(baseDirectory ?? AppContext.BaseDirectory, DefaultEyeModelName);
+        return string.Equals(trimmed, bundled, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static IReadOnlyList<EyeModelOption> GetAvailableEyeModels(string? modelsDirectory = null)
+    {
+        var list = new List<EyeModelOption>
+        {
+            new(DefaultEyeModelDisplayName, DefaultEyeModelName, true)
+        };
+
+        var dir = modelsDirectory ?? Utils.ModelsDirectory;
+        if (!Directory.Exists(dir))
+            return list;
+
+        try
+        {
+            var models = Directory.EnumerateFiles(dir, "*.onnx", SearchOption.TopDirectoryOnly)
+                .Select(path => new FileInfo(path))
+                .Where(info => !string.Equals(info.Name, DefaultEyeModelName, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(info.Name, "faceModel.onnx", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(info => info.LastWriteTimeUtc);
+
+            foreach (var info in models)
+                list.Add(new EyeModelOption(info.Name, info.FullName, false));
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("Could not enumerate saved eye models in {0}: {1}", dir, ex.Message);
+        }
+
+        return list;
+    }
+
+    public static void MigrateLegacyCalibrationFiles() =>
+        MigrateLegacyCalibrationFiles(AppContext.BaseDirectory, Utils.ModelsDirectory, Utils.ModelDataDirectory);
+
+    internal static void MigrateLegacyCalibrationFiles(string baseDirectory, string modelsDirectory, string modelDataDirectory)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(baseDirectory) || !Directory.Exists(baseDirectory))
+                return;
+
+            var fullBase = Path.GetFullPath(baseDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var fullModels = Path.GetFullPath(modelsDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var fullModelData = Path.GetFullPath(modelDataDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            if (!string.Equals(fullBase, fullModels, StringComparison.OrdinalIgnoreCase))
+            {
+                string[] modelSearchDirs = [fullBase, Path.Combine(fullBase, "Models")];
+                foreach (var dir in modelSearchDirs)
+                {
+                    if (!Directory.Exists(dir) || string.Equals(Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), fullModels, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    foreach (var file in Directory.EnumerateFiles(dir, "tuned_temporal_eye_tracking*.onnx", SearchOption.TopDirectoryOnly))
+                    {
+                        Directory.CreateDirectory(fullModels);
+                        var dest = Path.Combine(fullModels, Path.GetFileName(file));
+                        if (!File.Exists(dest))
+                            File.Copy(file, dest, overwrite: false);
+                    }
+                }
+            }
+
+            if (!string.Equals(fullBase, fullModelData, StringComparison.OrdinalIgnoreCase))
+            {
+                string[] dataSearchDirs = [fullBase, Path.Combine(fullBase, "ModelData")];
+                string[] captureFiles = ["gaze.bin", "blink.bin", "user_cal.bin"];
+                foreach (var dir in dataSearchDirs)
+                {
+                    if (!Directory.Exists(dir) || string.Equals(Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), fullModelData, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    foreach (var name in captureFiles)
+                    {
+                        var src = Path.Combine(dir, name);
+                        if (!File.Exists(src))
+                            continue;
+
+                        Directory.CreateDirectory(fullModelData);
+                        var dest = Path.Combine(fullModelData, name);
+                        if (!File.Exists(dest))
+                            File.Copy(src, dest, overwrite: false);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("Legacy calibration migration encountered an error: {0}", ex.Message);
+        }
+    }
+
+    internal static string CopyToPersistentModelsIfNeeded(string modelPath, string modelsDirectory, string baseDirectory)
+    {
+        if (IsDefaultModelPath(modelPath, baseDirectory))
+            return DefaultEyeModelName;
+
+        if (!File.Exists(modelPath))
+            return modelPath;
+
+        var fullSource = Path.GetFullPath(modelPath);
+        var fullModels = Path.GetFullPath(modelsDirectory);
+        var modelsPrefix = fullModels.EndsWith(Path.DirectorySeparatorChar)
+            ? fullModels
+            : fullModels + Path.DirectorySeparatorChar;
+
+        if (fullSource.StartsWith(modelsPrefix, StringComparison.OrdinalIgnoreCase))
+            return fullSource;
+
+        try
+        {
+            Directory.CreateDirectory(fullModels);
+            var fileName = Path.GetFileName(fullSource);
+            var dest = Path.Combine(fullModels, fileName);
+
+            if (File.Exists(dest))
+            {
+                if (FilesHaveIdenticalContent(fullSource, dest))
+                    return dest;
+
+                var stem = Path.GetFileNameWithoutExtension(fileName);
+                var ext = Path.GetExtension(fileName);
+                dest = Path.Combine(fullModels, $"{stem}_{DateTime.Now:yyyyMMdd_HHmmss}{ext}");
+                var suffix = 2;
+                while (File.Exists(dest))
+                {
+                    dest = Path.Combine(fullModels, $"{stem}_{DateTime.Now:yyyyMMdd_HHmmss}_{suffix++}{ext}");
+                }
+            }
+
+            File.Copy(fullSource, dest, overwrite: false);
+            return dest;
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("Could not copy eye model {0} to persistent directory {1}: {2}", modelPath, modelsDirectory, ex.Message);
+            return modelPath;
+        }
+    }
+
+    private static bool FilesHaveIdenticalContent(string firstPath, string secondPath)
+    {
+        var firstInfo = new FileInfo(firstPath);
+        var secondInfo = new FileInfo(secondPath);
+        if (firstInfo.Length != secondInfo.Length)
+            return false;
+
+        using var firstStream = File.OpenRead(firstPath);
+        using var secondStream = File.OpenRead(secondPath);
+        var firstHash = SHA256.HashData(firstStream);
+        var secondHash = SHA256.HashData(secondStream);
+        return firstHash.AsSpan().SequenceEqual(secondHash);
+    }
+
+    internal static string? ResolveEyeModelPath(
+        string? saved,
+        string modelsDirectory,
+        string baseDirectory,
+        out bool recoveredToPersistent)
+    {
+        recoveredToPersistent = false;
+        if (IsDefaultModelPath(saved, baseDirectory))
+            return null;
+
+        var raw = saved!.Trim();
+        var unescaped = raw.Contains('%') ? Uri.UnescapeDataString(raw) : raw;
+
+        if (Path.IsPathRooted(raw) && File.Exists(raw))
+        {
+            if (IsCustomModelInInstallDir(raw, modelsDirectory, baseDirectory))
+            {
+                var migrated = CopyToPersistentModelsIfNeeded(raw, modelsDirectory, baseDirectory);
+                recoveredToPersistent = !string.Equals(migrated, raw, StringComparison.Ordinal);
+                return migrated;
+            }
+            return raw;
+        }
+
+        if (!string.Equals(unescaped, raw, StringComparison.Ordinal) && Path.IsPathRooted(unescaped) && File.Exists(unescaped))
+        {
+            recoveredToPersistent = true;
+            return IsCustomModelInInstallDir(unescaped, modelsDirectory, baseDirectory)
+                ? CopyToPersistentModelsIfNeeded(unescaped, modelsDirectory, baseDirectory)
+                : unescaped;
+        }
+
+        // Recover calibrated models stored in persistent ModelsDirectory even if the saved path
+        // pointed to an older install directory, moved folder, or different drive.
+        var fileName = Path.GetFileName(unescaped);
+        if (!string.IsNullOrEmpty(fileName) && Directory.Exists(modelsDirectory))
+        {
+            var persistentCandidate = Path.Combine(modelsDirectory, fileName);
+            if (File.Exists(persistentCandidate))
+            {
+                recoveredToPersistent = !string.Equals(persistentCandidate, raw, StringComparison.Ordinal);
+                return persistentCandidate;
+            }
+        }
+
+        var baseCandidate = Path.Combine(baseDirectory, raw);
+        if (File.Exists(baseCandidate))
+        {
+            if (IsCustomModelInInstallDir(baseCandidate, modelsDirectory, baseDirectory))
+            {
+                var migrated = CopyToPersistentModelsIfNeeded(baseCandidate, modelsDirectory, baseDirectory);
+                recoveredToPersistent = !string.Equals(migrated, raw, StringComparison.Ordinal);
+                return migrated;
+            }
+            return baseCandidate;
+        }
+
+        if (!string.Equals(unescaped, raw, StringComparison.Ordinal))
+        {
+            var unescapedBaseCandidate = Path.Combine(baseDirectory, unescaped);
+            if (File.Exists(unescapedBaseCandidate))
+            {
+                if (IsCustomModelInInstallDir(unescapedBaseCandidate, modelsDirectory, baseDirectory))
+                {
+                    var migrated = CopyToPersistentModelsIfNeeded(unescapedBaseCandidate, modelsDirectory, baseDirectory);
+                    recoveredToPersistent = true;
+                    return migrated;
+                }
+                return unescapedBaseCandidate;
+            }
+        }
+
+        return baseCandidate;
+    }
+
+    private static bool IsCustomModelInInstallDir(string candidatePath, string modelsDirectory, string baseDirectory)
+    {
+        var fullCandidate = Path.GetFullPath(candidatePath);
+        var fullBase = Path.GetFullPath(baseDirectory);
+        var fullModels = Path.GetFullPath(modelsDirectory);
+        if (string.Equals(fullBase.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            fullModels.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var basePrefix = fullBase.EndsWith(Path.DirectorySeparatorChar)
+            ? fullBase
+            : fullBase + Path.DirectorySeparatorChar;
+        if (!fullCandidate.StartsWith(basePrefix, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var name = Path.GetFileName(fullCandidate);
+        return name.StartsWith("tuned_temporal_eye_tracking", StringComparison.OrdinalIgnoreCase);
+    }
 
     internal Task ReloadIfStartedAsync() => _model.ReloadAsync(onlyIfStarted: true);
 
@@ -64,18 +387,18 @@ public class EyePipelineManager
 
     private DefaultInferenceRunner CreateInference()
     {
-        const string defaultEyeModelName = "eyeModel.onnx";
-        var saved = _localSettings.ReadSetting<string>("EyeHome_EyeModel", defaultEyeModelName);
-        var bundled = Path.Combine(AppContext.BaseDirectory, defaultEyeModelName);
-        if (!string.IsNullOrEmpty(saved) && saved != defaultEyeModelName && saved != bundled)
+        var saved = _localSettings.ReadSetting<string>(EyeModelSettingKey, DefaultEyeModelName);
+        var bundled = Path.Combine(AppContext.BaseDirectory, DefaultEyeModelName);
+        var resolved = ResolveEyeModelPath(saved, Utils.ModelsDirectory, AppContext.BaseDirectory, out var recoveredToPersistent);
+        if (!string.IsNullOrEmpty(resolved))
         {
             try
             {
-                var path = Path.Combine(AppContext.BaseDirectory, saved);
-                // Older versions saved the picker's URI-escaped path.
-                if (!File.Exists(path) && saved.Contains('%'))
-                    path = Path.Combine(AppContext.BaseDirectory, Uri.UnescapeDataString(saved));
-                return _inferenceFactory.Create(path, isEyeModel: true);
+                var runner = _inferenceFactory.Create(resolved, isEyeModel: true);
+                _activeEyeModelPath = resolved;
+                if (recoveredToPersistent)
+                    _localSettings.SaveSetting(EyeModelSettingKey, resolved);
+                return runner;
             }
             catch (Exception ex)
             {
@@ -85,6 +408,7 @@ public class EyePipelineManager
             }
         }
 
+        _activeEyeModelPath = DefaultEyeModelName;
         return _inferenceFactory.Create(bundled, isEyeModel: true);
     }
 
@@ -113,25 +437,18 @@ public class EyePipelineManager
     public void LoadEyeStabilization()
     {
         var stabilizeEyes = _localSettings.ReadSetting<bool>("AppSettings_StabilizeEyes", true);
-        lock (_pipeline.SyncRoot)
-            _pipeline.StabilizeEyes = stabilizeEyes;
+        _pipeline.StabilizeEyes = stabilizeEyes;
     }
 
     public void SetLeftTransformation(CameraSettings cameraSettings)
     {
-        lock (_pipeline.SyncRoot)
-        {
-            if (_pipeline.ImageTransformer is DualImageTransformer dual)
-                dual.LeftTransformer.Transformation = cameraSettings;
-        }
+        if (_pipeline.ImageTransformer is DualImageTransformer dual)
+            dual.LeftTransformer.Transformation = cameraSettings;
     }
     public void SetRightTransformation(CameraSettings cameraSettings)
     {
-        lock (_pipeline.SyncRoot)
-        {
-            if (_pipeline.ImageTransformer is DualImageTransformer dual)
-                dual.RightTransformer.Transformation = cameraSettings;
-        }
+        if (_pipeline.ImageTransformer is DualImageTransformer dual)
+            dual.RightTransformer.Transformation = cameraSettings;
     }
 
     private int _leftVersion;

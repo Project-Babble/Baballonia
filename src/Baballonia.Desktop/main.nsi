@@ -167,9 +167,9 @@
 
 Section "Uninstall"
 
-  ;Prompt to delete local data
-  MessageBox MB_YESNO|MB_ICONQUESTION \
-    "Do you also want to delete local user data/settings (stored under %APPDATA%\ProjectBabble)?" \
+  ;Prompt to delete local data (default to No so reinstalling/updating preserves calibrations and profiles)
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \
+    "Do you also want to delete local user data, settings, calibration profiles, and trained eye models (stored under %APPDATA%\ProjectBabble)?" \
     IDNO skip_userdata
 
   RMDir /r "$APPDATA\ProjectBabble"

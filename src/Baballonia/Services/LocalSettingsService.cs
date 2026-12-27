@@ -5,7 +5,10 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
 
@@ -15,28 +18,34 @@ namespace Baballonia.Services;
 /// Persists application settings to LocalSettings.json.
 /// Incorporates atomic writes and corruption-safe recovery from origin/expr-opt (commit 37d2d2c by dan2wik).
 /// </summary>
-public class LocalSettingsService : ILocalSettingsService
+public class LocalSettingsService : ILocalSettingsService, IDisposable
 {
     public static readonly string DefaultApplicationDataFolder = Utils.IsSupportedDesktopOS ? "ApplicationData" : "";
     public const string DefaultLocalSettingsFile = "LocalSettings.json";
 
+    private static readonly JsonSerializerOptions JsonSerializerOptions = new()
+    {
+        WriteIndented = true
+    };
+
+    private static readonly ConcurrentDictionary<Type, (PropertyInfo Property, SavedSettingAttribute Attribute)[]> SavedPropertiesCache = new();
+
     private readonly string _localApplicationData = Utils.PersistentDataDirectory;
     private readonly string _localSettingsFile;
+    internal string SettingsFilePath => _localSettingsFile;
+    internal bool UsesDefaultLocation { get; }
 
     private ConcurrentDictionary<string, JsonElement> _settings;
     private long _revision;
+    private int _dirty;
     internal long Revision => Volatile.Read(ref _revision);
+    internal event Action? SettingsChanged;
     private readonly DebounceFunction _debouncedSave;
     private readonly object _saveLock = new();
 
     // Set when the file existed but couldn't be read (e.g. transiently locked): we run on an in-memory
     // config this session and refuse to write, rather than overwrite a possibly-good file with empty.
     private bool _saveBlocked;
-
-    private readonly JsonSerializerOptions _jsonSerializerOptions = new()
-    {
-        WriteIndented = true
-    };
 
     private readonly ILogger<LocalSettingsService> _logger;
 
@@ -47,6 +56,7 @@ public class LocalSettingsService : ILocalSettingsService
 
         var applicationDataFolder =
             Path.Combine(_localApplicationData, opt.ApplicationDataFolder ?? DefaultApplicationDataFolder);
+        UsesDefaultLocation = string.IsNullOrEmpty(opt.LocalSettingsFile) && string.IsNullOrEmpty(opt.ApplicationDataFolder);
         _localSettingsFile = opt.LocalSettingsFile ?? Path.Combine(applicationDataFolder, DefaultLocalSettingsFile);
 
         _debouncedSave = new DebounceFunction(() =>
@@ -69,19 +79,25 @@ public class LocalSettingsService : ILocalSettingsService
     private void Initialize()
     {
         var outcome = TryLoad(_localSettingsFile, out var loaded);
-        if (outcome is LoadOutcome.Loaded or LoadOutcome.Missing)
+        if (outcome == LoadOutcome.Loaded)
         {
             _settings = loaded ?? new ConcurrentDictionary<string, JsonElement>();
             return;
         }
 
-        // The file is present but unreadable/corrupt. Recover the last-known-good backup if we have one.
+        // The file is missing or unreadable/corrupt. Recover the last-known-good backup if we have one.
         if (TryLoad(_localSettingsFile + ".bak", out var fromBackup) == LoadOutcome.Loaded)
         {
             _settings = fromBackup!;
-            _logger.LogWarning("Settings file was unreadable; recovered from backup");
+            _logger.LogWarning("Settings file was {Outcome}; recovered from backup", outcome);
             try { File.Copy(_localSettingsFile + ".bak", _localSettingsFile, overwrite: true); }
             catch (Exception e) { _logger.LogError("Could not restore settings from backup: {}", e.Message); }
+            return;
+        }
+
+        if (outcome == LoadOutcome.Missing)
+        {
+            _settings = new ConcurrentDictionary<string, JsonElement>();
             return;
         }
 
@@ -145,6 +161,51 @@ public class LocalSettingsService : ILocalSettingsService
         {
             if (_settings.TryGetValue(key, out var obj))
             {
+                if (typeof(T) == typeof(JsonElement))
+                    return Unsafe.As<JsonElement, T>(ref obj);
+
+                if (typeof(T) == typeof(bool))
+                {
+                    if (obj.ValueKind == JsonValueKind.True)
+                    {
+                        var v = true;
+                        return Unsafe.As<bool, T>(ref v);
+                    }
+                    if (obj.ValueKind == JsonValueKind.False)
+                    {
+                        var v = false;
+                        return Unsafe.As<bool, T>(ref v);
+                    }
+                }
+                else if (typeof(T) == typeof(int))
+                {
+                    if (obj.ValueKind == JsonValueKind.Number && obj.TryGetInt32(out var v))
+                        return Unsafe.As<int, T>(ref v);
+                }
+                else if (typeof(T) == typeof(float))
+                {
+                    if (obj.ValueKind == JsonValueKind.Number && obj.TryGetSingle(out var v))
+                        return Unsafe.As<float, T>(ref v);
+                }
+                else if (typeof(T) == typeof(double))
+                {
+                    if (obj.ValueKind == JsonValueKind.Number && obj.TryGetDouble(out var v))
+                        return Unsafe.As<double, T>(ref v);
+                }
+                else if (typeof(T) == typeof(string))
+                {
+                    if (obj.ValueKind == JsonValueKind.String)
+                    {
+                        var v = obj.GetString();
+                        return Unsafe.As<string?, T>(ref v);
+                    }
+                    if (obj.ValueKind == JsonValueKind.Null)
+                    {
+                        string? v = null;
+                        return Unsafe.As<string?, T>(ref v);
+                    }
+                }
+
                 return obj.Deserialize<T>();
             }
         }
@@ -159,6 +220,9 @@ public class LocalSettingsService : ILocalSettingsService
     public void ForceSave()
     {
         _debouncedSave.Cancel();
+        if (Volatile.Read(ref _dirty) == 0)
+            return;
+
         try
         {
             PersistSettings();
@@ -176,14 +240,25 @@ public class LocalSettingsService : ILocalSettingsService
 
         lock (_saveLock)
         {
-            var json = JsonSerializer.Serialize(_settings, _jsonSerializerOptions);
-            WriteAllTextAtomic(_localSettingsFile, json);
+            if (Interlocked.Exchange(ref _dirty, 0) == 0)
+                return;
+
+            try
+            {
+                var json = JsonSerializer.Serialize(_settings, JsonSerializerOptions);
+                WriteAllTextAtomic(_localSettingsFile, json);
+            }
+            catch
+            {
+                Volatile.Write(ref _dirty, 1);
+                throw;
+            }
         }
 
         _logger.LogInformation("Saving settings");
     }
 
-    private static void WriteAllTextAtomic(string path, string contents)
+    internal static void WriteAllTextAtomic(string path, string contents)
     {
         var directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
@@ -225,37 +300,41 @@ public class LocalSettingsService : ILocalSettingsService
         }
 
         if (_settings.TryGetValue(key, out var existing) &&
-            JsonSerializer.Serialize(existing) == JsonSerializer.Serialize(element))
+            JsonElement.DeepEquals(existing, element))
             return;
 
         _settings[key] = element;
+        Volatile.Write(ref _dirty, 1);
         Interlocked.Increment(ref _revision);
+        SettingsChanged?.Invoke();
         _debouncedSave.Call();
     }
 
+    private static (PropertyInfo Property, SavedSettingAttribute Attribute)[] GetSavedProperties(Type type) =>
+        SavedPropertiesCache.GetOrAdd(type, static t =>
+        {
+            var properties = t.GetProperties();
+            var result = new List<(PropertyInfo, SavedSettingAttribute)>();
+            foreach (var property in properties)
+            {
+                var attributes = property.GetCustomAttributes(typeof(SavedSettingAttribute), false);
+                if (attributes.Length > 0)
+                    result.Add((property, (SavedSettingAttribute)attributes[0]));
+            }
+            return result.ToArray();
+        });
+
     public void Load(object instance)
     {
-        var type = instance.GetType();
-        var properties = type.GetProperties();
-
-        foreach (var property in properties)
+        foreach (var (property, savedSettingAttribute) in GetSavedProperties(instance.GetType()))
         {
-            var attributes = property.GetCustomAttributes(typeof(SavedSettingAttribute), false);
-
-            if (attributes.Length <= 0)
-            {
-                continue;
-            }
-
-            var savedSettingAttribute = (SavedSettingAttribute)attributes[0];
             var settingName = savedSettingAttribute.GetName();
             var defaultValue = savedSettingAttribute.Default();
 
             try
             {
-                var setting =
-                    ReadSetting<JsonElement>(settingName, default, savedSettingAttribute.ForceLocal());
-                if (setting.ValueKind != JsonValueKind.Undefined && setting.ValueKind != JsonValueKind.Null)
+                if (_settings.TryGetValue(settingName, out var setting) &&
+                    setting.ValueKind != JsonValueKind.Undefined && setting.ValueKind != JsonValueKind.Null)
                 {
                     var value = setting.Deserialize(property.PropertyType);
                     property.SetValue(instance, value);
@@ -278,22 +357,15 @@ public class LocalSettingsService : ILocalSettingsService
 
     public void Save(object instance)
     {
-        var type = instance.GetType();
-        var properties = type.GetProperties();
-
-        foreach (var property in properties)
+        foreach (var (property, savedSettingAttribute) in GetSavedProperties(instance.GetType()))
         {
-            var attributes = property.GetCustomAttributes(typeof(SavedSettingAttribute), false);
-
-            if (attributes.Length <= 0)
-            {
-                continue;
-            }
-
-            var savedSettingAttribute = (SavedSettingAttribute)attributes[0];
             var settingName = savedSettingAttribute.GetName();
-
             SaveSetting(settingName, property.GetValue(instance), savedSettingAttribute.ForceLocal());
         }
+    }
+
+    public void Dispose()
+    {
+        _debouncedSave.Dispose();
     }
 }

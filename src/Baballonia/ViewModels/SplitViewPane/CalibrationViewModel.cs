@@ -1,8 +1,10 @@
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Baballonia.Contracts;
 using Baballonia.Helpers;
 using Baballonia.Models;
 using Baballonia.Services;
+using Baballonia.Services.Calibration;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.DependencyInjection;
 using CommunityToolkit.Mvvm.Input;
@@ -10,8 +12,10 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Baballonia.ViewModels.SplitViewPane;
 
@@ -36,28 +40,55 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
     public ObservableCollection<SliderBindableSetting> NoseSettings { get; set; }
     public ObservableCollection<SliderBindableSetting> CheekSettings { get; set; }
 
+    public ObservableCollection<CalibrationProfileInfo> Profiles { get; } = [];
+    public ObservableCollection<EyeModelOption> AvailableEyeModels { get; } = [];
+
     private ILocalSettingsService _settingsService { get; }
     private readonly ICalibrationService _calibrationService;
     private readonly ProcessingLoopService _processingLoopService;
+    private readonly EyePipelineManager _eyePipelineManager;
     // Separate latest values prevent a busy face camera from displacing an eye update.
-    private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
+    private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
     private float[]? _latestEye;
     private float[]? _latestFace;
     private float[]? _displayedEye;
     private float[]? _displayedFace;
     private PreviewGroup _visibleGroups;
     private bool _refreshingBounds;
+    private bool _syncingProfileSelection;
+    private bool _syncingEyeModelSelection;
+    private bool _isRenamingProfile;
     private bool _disposed;
 
     private readonly (PreviewGroup Group, SliderBindableSetting Setting, int Index)[] _faceSliders;
 
     // Sensitivity sliders and reset buttons are disabled while auto-calibration drives the bounds
     [ObservableProperty]
-    [NotifyCanExecuteChangedFor(nameof(ResetMinimumsCommand), nameof(ResetMaximumsCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ResetMinimumsCommand), nameof(ResetMaximumsCommand), nameof(ResetToGenericDefaultCommand))]
     private bool _isManualCalibrationEnabled;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(BeginRenameProfileCommand), nameof(DeleteProfileCommand))]
+    private CalibrationProfileInfo? _selectedProfile;
+
+    [ObservableProperty]
+    private EyeModelOption? _selectedEyeModel;
+
+    [ObservableProperty]
+    private bool _isEditingProfileName;
+
+    [ObservableProperty]
+    private string _profileNameInput = string.Empty;
+
+    [ObservableProperty]
+    private string _profileNamePromptLabel = "New Profile Name";
+
+    [ObservableProperty]
+    private string _profileStatusMessage = string.Empty;
 
     public CalibrationViewModel(EyePipelineManager eyePipelineManager)
     {
+        _eyePipelineManager = eyePipelineManager;
         _settingsService = Ioc.Default.GetService<ILocalSettingsService>()!;
         _calibrationService = Ioc.Default.GetService<ICalibrationService>()!;
         _processingLoopService = Ioc.Default.GetService<ProcessingLoopService>()!;
@@ -157,8 +188,13 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
         _processingLoopService.ExpressionChangeEvent += ExpressionUpdateHandler;
         _calibrationService.AutoCalibrationReset += OnAutoCalibrationReset;
         _calibrationService.AutoCalibrationEnabledChanged += OnAutoCalibrationEnabledChanged;
+        _calibrationService.ProfilesChanged += OnProfilesChanged;
+        _calibrationService.ActiveProfileChanged += OnActiveProfileChanged;
+        _eyePipelineManager.EyeModelChanged += OnEyeModelChanged;
         IsManualCalibrationEnabled = !_calibrationService.AutoCalibrationEnabled;
 
+        RefreshProfilesList();
+        RefreshAvailableEyeModels();
         LoadInitialSettings();
         _settingsService.Load(this);
         _previewTimer.Tick += RefreshPreview;
@@ -167,6 +203,388 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
     private IEnumerable<SliderBindableSetting> AllSettings() =>
         EyeSettings.Concat(JawSettings).Concat(CheekSettings)
             .Concat(NoseSettings).Concat(MouthSettings).Concat(TongueSettings);
+
+    private bool CanModifySelectedProfile() => SelectedProfile is { IsBuiltIn: false };
+
+    partial void OnSelectedProfileChanged(CalibrationProfileInfo? value)
+    {
+        if (_disposed || _syncingProfileSelection || value == null)
+            return;
+
+        if (string.Equals(_calibrationService.ActiveProfile.Id, value.Id, StringComparison.Ordinal))
+            return;
+
+        try
+        {
+            var active = _calibrationService.SelectProfile(value.Id);
+            LoadInitialSettings();
+            RefreshAvailableEyeModels();
+            ProfileStatusMessage = $"Switched to profile '{active.Name}'.";
+            _ = ApplyProfileEyeModelAsync(active.EyeModelPath);
+        }
+        catch (Exception ex)
+        {
+            ProfileStatusMessage = $"Could not switch profile: {ex.Message}";
+            RefreshProfilesList();
+        }
+    }
+
+    partial void OnSelectedEyeModelChanged(EyeModelOption? value)
+    {
+        if (_disposed || _syncingEyeModelSelection || value == null)
+            return;
+
+        _ = ApplySelectedEyeModelOptionAsync(value);
+    }
+
+    private async Task ApplySelectedEyeModelOptionAsync(EyeModelOption option)
+    {
+        try
+        {
+            if (option.IsDefault)
+            {
+                await _eyePipelineManager.SelectDefaultModelAsync();
+                _calibrationService.SetActiveProfileEyeModel(EyePipelineManager.DefaultEyeModelName);
+                if (!_disposed)
+                    ProfileStatusMessage = $"Using {EyePipelineManager.DefaultEyeModelDisplayName}.";
+            }
+            else
+            {
+                await _eyePipelineManager.SelectModelAsync(option.Path);
+                _calibrationService.SetActiveProfileEyeModel(option.Path);
+                if (!_disposed)
+                    ProfileStatusMessage = $"Loaded eye model '{option.DisplayName}'.";
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+            {
+                ProfileStatusMessage = $"Could not load eye model '{option.DisplayName}': {ex.Message}";
+                RefreshAvailableEyeModels();
+            }
+        }
+    }
+
+    private async Task ApplyProfileEyeModelAsync(string? eyeModelPath)
+    {
+        if (!Utils.IsSupportedDesktopOS || _disposed)
+            return;
+
+        try
+        {
+            if (EyePipelineManager.IsDefaultModelPath(eyeModelPath))
+            {
+                if (!EyePipelineManager.IsDefaultModelPath(_eyePipelineManager.ActiveEyeModelPath))
+                    await _eyePipelineManager.SelectDefaultModelAsync();
+                return;
+            }
+
+            var resolved = EyePipelineManager.ResolveEyeModelPath(
+                eyeModelPath, Utils.ModelsDirectory, AppContext.BaseDirectory, out _);
+            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+            {
+                if (!string.Equals(resolved, _eyePipelineManager.ActiveEyeModelPath, StringComparison.OrdinalIgnoreCase))
+                    await _eyePipelineManager.SelectModelAsync(resolved);
+            }
+            else
+            {
+                await _eyePipelineManager.SelectDefaultModelAsync();
+                if (!_disposed)
+                    ProfileStatusMessage = "Profile's saved eye model was not found; using Generic Default.";
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+                ProfileStatusMessage = $"Could not load profile eye model: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private void BeginCreateProfile()
+    {
+        _isRenamingProfile = false;
+        ProfileNamePromptLabel = "New Avatar Profile Name";
+        ProfileNameInput = string.Empty;
+        IsEditingProfileName = true;
+    }
+
+    [RelayCommand(CanExecute = nameof(CanModifySelectedProfile))]
+    private void BeginRenameProfile()
+    {
+        if (SelectedProfile is not { IsBuiltIn: false } current)
+            return;
+
+        _isRenamingProfile = true;
+        ProfileNamePromptLabel = "Rename Profile";
+        ProfileNameInput = current.Name;
+        IsEditingProfileName = true;
+    }
+
+    [RelayCommand]
+    private void ConfirmProfileName()
+    {
+        var name = ProfileNameInput.Trim();
+        if (string.IsNullOrEmpty(name))
+        {
+            ProfileStatusMessage = "Please enter a profile name.";
+            return;
+        }
+
+        try
+        {
+            if (_isRenamingProfile && SelectedProfile is { IsBuiltIn: false } current)
+            {
+                var renamed = _calibrationService.RenameProfile(current.Id, name);
+                ProfileStatusMessage = $"Renamed profile to '{renamed.Name}'.";
+            }
+            else
+            {
+                var created = _calibrationService.CreateProfile(name, copyFromCurrent: false);
+                ProfileStatusMessage = $"Created profile '{created.Name}' from Generic Default.";
+                _ = ApplyProfileEyeModelAsync(created.EyeModelPath);
+            }
+
+            IsEditingProfileName = false;
+            ProfileNameInput = string.Empty;
+            RefreshProfilesList();
+            RefreshAvailableEyeModels();
+            LoadInitialSettings();
+        }
+        catch (Exception ex)
+        {
+            ProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private void CancelProfileName()
+    {
+        IsEditingProfileName = false;
+        ProfileNameInput = string.Empty;
+    }
+
+    [RelayCommand]
+    private void DuplicateProfile()
+    {
+        if (SelectedProfile is not { } current)
+            return;
+
+        try
+        {
+            var copy = _calibrationService.DuplicateProfile(current.Id);
+            RefreshProfilesList();
+            RefreshAvailableEyeModels();
+            LoadInitialSettings();
+            ProfileStatusMessage = $"Created copy '{copy.Name}'.";
+        }
+        catch (Exception ex)
+        {
+            ProfileStatusMessage = $"Could not duplicate profile: {ex.Message}";
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanModifySelectedProfile))]
+    private void DeleteProfile()
+    {
+        if (SelectedProfile is not { IsBuiltIn: false } current)
+            return;
+
+        var deletedName = current.Name;
+        if (_calibrationService.DeleteProfile(current.Id))
+        {
+            IsEditingProfileName = false;
+            RefreshProfilesList();
+            RefreshAvailableEyeModels();
+            LoadInitialSettings();
+            ProfileStatusMessage = $"Deleted profile '{deletedName}'. Switched to '{_calibrationService.ActiveProfile.Name}'.";
+            _ = ApplyProfileEyeModelAsync(_calibrationService.ActiveProfile.EyeModelPath);
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(IsManualCalibrationEnabled))]
+    private async Task ResetToGenericDefaultAsync()
+    {
+        _calibrationService.ResetActiveProfileToGenericDefault();
+        LoadInitialSettings();
+        if (Utils.IsSupportedDesktopOS)
+        {
+            try
+            {
+                await _eyePipelineManager.SelectDefaultModelAsync();
+            }
+            catch (Exception ex)
+            {
+                if (!_disposed)
+                    ProfileStatusMessage = $"Reset sliders, but could not load default eye model: {ex.Message}";
+                return;
+            }
+        }
+        RefreshAvailableEyeModels();
+        if (!_disposed)
+            ProfileStatusMessage = $"Reset '{_calibrationService.ActiveProfile.Name}' to Generic Default.";
+    }
+
+    [RelayCommand]
+    private async Task UseGenericEyeModelAsync()
+    {
+        try
+        {
+            await _eyePipelineManager.SelectDefaultModelAsync();
+            _calibrationService.SetActiveProfileEyeModel(EyePipelineManager.DefaultEyeModelName);
+            RefreshAvailableEyeModels();
+            if (!_disposed)
+                ProfileStatusMessage = $"Using {EyePipelineManager.DefaultEyeModelDisplayName}.";
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+                ProfileStatusMessage = $"Could not switch to Generic Default eye model: {ex.Message}";
+        }
+    }
+
+    internal async Task BrowseEyeModelAsync(IStorageProvider storage)
+    {
+        if (_disposed)
+            return;
+
+        try
+        {
+            using var folder = await storage.TryGetFolderFromPathAsync(Utils.ModelsDirectory);
+            if (_disposed) return;
+
+            var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Select Eye Calibration ONNX Model",
+                AllowMultiple = false,
+                SuggestedStartLocation = folder,
+                FileTypeFilter = [new FilePickerFileType("ONNX Models") { Patterns = ["*.onnx"] }]
+            });
+            if (files.Count == 0) return;
+
+            using var file = files[0];
+            if (_disposed) return;
+
+            var modelPath = file.TryGetLocalPath();
+            if (string.IsNullOrEmpty(modelPath)) return;
+
+            var persisted = await _eyePipelineManager.SelectModelAndPersistAsync(modelPath);
+            _calibrationService.SetActiveProfileEyeModel(persisted);
+            RefreshAvailableEyeModels();
+            if (!_disposed)
+                ProfileStatusMessage = $"Saved & loaded eye model '{Path.GetFileName(persisted)}' for '{_calibrationService.ActiveProfile.Name}'.";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+                ProfileStatusMessage = $"Could not load eye model: {ex.Message}";
+        }
+    }
+
+    private void RefreshProfilesList()
+    {
+        if (_disposed) return;
+        _syncingProfileSelection = true;
+        try
+        {
+            var latest = _calibrationService.Profiles;
+            var active = _calibrationService.ActiveProfile;
+
+            Profiles.Clear();
+            foreach (var profile in latest)
+                Profiles.Add(profile);
+
+            SelectedProfile = Profiles.FirstOrDefault(p => string.Equals(p.Id, active.Id, StringComparison.Ordinal))
+                ?? Profiles.FirstOrDefault();
+        }
+        finally
+        {
+            _syncingProfileSelection = false;
+        }
+    }
+
+    private void RefreshAvailableEyeModels()
+    {
+        if (_disposed) return;
+        _syncingEyeModelSelection = true;
+        try
+        {
+            var options = EyePipelineManager.GetAvailableEyeModels();
+            var desiredPath = _calibrationService.ActiveProfile.EyeModelPath;
+            if (string.IsNullOrWhiteSpace(desiredPath))
+                desiredPath = _settingsService.ReadSetting<string>("EyeHome_EyeModel", EyePipelineManager.DefaultEyeModelName);
+
+            AvailableEyeModels.Clear();
+            foreach (var option in options)
+                AvailableEyeModels.Add(option);
+
+            EyeModelOption? match = null;
+            if (EyePipelineManager.IsDefaultModelPath(desiredPath))
+            {
+                match = AvailableEyeModels.FirstOrDefault(m => m.IsDefault);
+            }
+            else if (!string.IsNullOrWhiteSpace(desiredPath))
+            {
+                var fileName = Path.GetFileName(desiredPath);
+                match = AvailableEyeModels.FirstOrDefault(m =>
+                    string.Equals(m.Path, desiredPath, StringComparison.OrdinalIgnoreCase) ||
+                    (!m.IsDefault && string.Equals(Path.GetFileName(m.Path), fileName, StringComparison.OrdinalIgnoreCase)));
+
+                if (match == null && File.Exists(desiredPath))
+                {
+                    match = new EyeModelOption(fileName, desiredPath, false);
+                    AvailableEyeModels.Add(match);
+                }
+            }
+
+            SelectedEyeModel = match ?? AvailableEyeModels.FirstOrDefault();
+        }
+        finally
+        {
+            _syncingEyeModelSelection = false;
+        }
+    }
+
+    private void OnProfilesChanged()
+    {
+        void Apply()
+        {
+            if (_disposed) return;
+            RefreshProfilesList();
+            RefreshAvailableEyeModels();
+        }
+
+        if (Dispatcher.UIThread.CheckAccess()) Apply();
+        else Dispatcher.UIThread.Post(Apply);
+    }
+
+    private void OnActiveProfileChanged()
+    {
+        void Apply()
+        {
+            if (_disposed) return;
+            RefreshProfilesList();
+            RefreshAvailableEyeModels();
+            LoadInitialSettings();
+        }
+
+        if (Dispatcher.UIThread.CheckAccess()) Apply();
+        else Dispatcher.UIThread.Post(Apply);
+    }
+
+    private void OnEyeModelChanged(string _)
+    {
+        void Apply()
+        {
+            if (_disposed) return;
+            RefreshAvailableEyeModels();
+        }
+
+        if (Dispatcher.UIThread.CheckAccess()) Apply();
+        else Dispatcher.UIThread.Post(Apply);
+    }
 
     private void OnAutoCalibrationReset()
     {
@@ -244,9 +662,11 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
     private void UpdateSlider(SliderBindableSetting setting, float weight)
     {
         RefreshAutoCalibrationUpper(setting);
-        setting.CurrentExpression = Math.Clamp(
+        var value = Math.Clamp(
             weight.Remap(setting.Lower, setting.Upper, setting.Min, setting.Max),
             setting.Min, setting.Max);
+        if (MathF.Abs(setting.CurrentExpression - value) > 0.002f)
+            setting.CurrentExpression = value;
     }
 
     private void RefreshAutoCalibrationUpper(SliderBindableSetting setting)
@@ -309,6 +729,9 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
         _processingLoopService.ExpressionChangeEvent -= ExpressionUpdateHandler;
         _calibrationService.AutoCalibrationReset -= OnAutoCalibrationReset;
         _calibrationService.AutoCalibrationEnabledChanged -= OnAutoCalibrationEnabledChanged;
+        _calibrationService.ProfilesChanged -= OnProfilesChanged;
+        _calibrationService.ActiveProfileChanged -= OnActiveProfileChanged;
+        _eyePipelineManager.EyeModelChanged -= OnEyeModelChanged;
         foreach (var setting in AllSettings())
             setting.PropertyChanged -= OnSettingChanged;
     }

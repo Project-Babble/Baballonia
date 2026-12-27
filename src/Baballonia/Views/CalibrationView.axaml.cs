@@ -1,5 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using Baballonia.ViewModels.SplitViewPane;
 
@@ -84,6 +86,31 @@ public partial class CalibrationView : ViewBase
             if (TongueGroup.IsExpanded) groups |= PreviewGroup.Tongue;
         }
         _preview?.SetPreviewGroups(groups);
+    }
+
+    private async void OnBrowseEyeModelClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not CalibrationViewModel vm || TopLevel.GetTopLevel(this) is not { } topLevel)
+            return;
+
+        await vm.BrowseEyeModelAsync(topLevel.StorageProvider);
+    }
+
+    private void OnProfileNameKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (DataContext is not CalibrationViewModel vm)
+            return;
+
+        if (e.Key == Key.Enter)
+        {
+            vm.ConfirmProfileNameCommand.Execute(null);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            vm.CancelProfileNameCommand.Execute(null);
+            e.Handled = true;
+        }
     }
 }
 
