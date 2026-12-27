@@ -4,6 +4,7 @@ using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using OpenCvSharp;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -18,10 +19,11 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
     public int OutputSize { get; private set; }
     public DenseTensor<float> InputTensor { get; private set; }
     private ILogger _logger;
-    private InferenceSession _session;
-    private RunOptions _runOptions;
-    private string[] _inputNames;
-    private string[] _outputNames;
+    private InferenceSession? _session;
+    private RunOptions? _runOptions;
+    private OrtIoBinding? _ioBinding;
+    private string[] _inputNames = [];
+    private string[] _outputNames = [];
     private OrtValue[] _inputs = [];
     private OrtValue[] _outputs = [];
     private bool _extendedEyeOutput;
@@ -57,14 +59,34 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         else
             sessionOptions.AppendExecutionProvider_CPU();
 
-        if (provider == "CPU" && RuntimeInformation.ProcessArchitecture == Architecture.X64)
+        if (provider == "CPU")
         {
-            // The small two-tower eye CNN runs faster on x64 without NCHWc layout
-            // conversions. It also benefits more from the fourth thread than face.
-            if (isEyeModel)
+            if (Utils.IsSupportedDesktopOS)
+            {
+                // Two models can run concurrently. Avoid creating one full CPU pool per camera,
+                // but keep helpers ready between operators within a single inference pass.
+                sessionOptions.IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+                sessionOptions.AddSessionConfigEntry("session.force_spinning_stop", "1");
+            }
+            else
+            {
+                sessionOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+            }
+
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X64 && isEyeModel)
+            {
+                // The small two-tower eye CNN runs faster on x64 without NCHWc layout
+                // conversions.
                 sessionOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_EXTENDED;
-            else if (Utils.IsSupportedDesktopOS)
-                sessionOptions.IntraOpNumThreads = Math.Min(3, sessionOptions.IntraOpNumThreads);
+            }
+        }
+        else
+        {
+            // Let the CPU sleep during GPU work. Spinning here can consume a whole
+            // core per stream even though the model is running on the GPU.
+            sessionOptions.IntraOpNumThreads = 1;
+            sessionOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+            sessionOptions.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
         }
 
         // Bind the same tensor memory for every frame. A runner belongs to one pipeline worker.
@@ -72,6 +94,7 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         OrtValue? input = null;
         OrtValue? output = null;
         RunOptions? runOptions = null;
+        OrtIoBinding? ioBinding = null;
         try
         {
             var inputInfo = session.InputMetadata.First();
@@ -95,23 +118,36 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             OrtValue[] inputs = [input];
             OrtValue[] outputs = output == null ? [] : [output];
 
+            if (output != null && provider == "CPU")
+            {
+                ioBinding = session.CreateIoBinding();
+                ioBinding.BindInput(inputInfo.Key, input);
+                ioBinding.BindOutput(outputInfo.Key, output);
+            }
+
             // Pay first-run kernel and buffer setup costs on the model loader thread.
             // A failed warm-up must leave the current session usable during a reload.
             var extendedEyeOutput = false;
-            if (output != null)
+            if (ioBinding != null)
+            {
+                session.RunWithBinding(runOptions, ioBinding);
+                if (isEyeModel) extendedEyeOutput = ValidateEyeOutput(session, output!);
+            }
+            else if (output != null)
             {
                 session.Run(runOptions, inputNames, inputs, outputNames, outputs);
                 if (isEyeModel) extendedEyeOutput = ValidateEyeOutput(session, output);
             }
-            else if (isEyeModel)
+            else
             {
                 using var results = session.Run(runOptions, inputNames, inputs, outputNames);
-                extendedEyeOutput = ValidateEyeOutput(session, results[0]);
+                if (isEyeModel) extendedEyeOutput = ValidateEyeOutput(session, results[0]);
             }
 
             Dispose();
             _session = session;
             _runOptions = runOptions;
+            _ioBinding = ioBinding;
             _inputNames = inputNames;
             _outputNames = outputNames;
             _inputs = inputs;
@@ -124,6 +160,7 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         }
         catch
         {
+            ioBinding?.Dispose();
             runOptions?.Dispose();
             output?.Dispose();
             input?.Dispose();
@@ -179,14 +216,23 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             OperatingSystem.IsWatchOS() ||
             OperatingSystem.IsTvOS())
         {
-            sessionOptions.AppendExecutionProvider_CoreML();
+            try
+            {
+                sessionOptions.AppendExecutionProvider("CoreML", new Dictionary<string, string>
+                {
+                    ["ModelFormat"] = "MLProgram",
+                    ["MLComputeUnits"] = "ALL"
+                });
+            }
+            catch (Exception)
+            {
+                sessionOptions.AppendExecutionProvider_CoreML();
+            }
             return "CoreML";
         }
 
         if (OperatingSystem.IsWindows())
         {
-            // Let the CPU sleep during GPU work. Spinning here can consume a whole
-            // core per stream even though the model is running on the GPU.
             sessionOptions.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
             sessionOptions.EnableMemoryPattern = false;
             // If DirectML is supported on the user's system, try using it first.
@@ -194,7 +240,6 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             try
             {
                 sessionOptions.AppendExecutionProvider_DML();
-                sessionOptions.IntraOpNumThreads = 1;
                 return "DirectML";
             }
             catch (Exception)
@@ -204,40 +249,51 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             }
         }
 
+        var availableProviders = OrtEnv.Instance().GetAvailableProviders();
+
         // If the user's system does not support DirectML (for whatever reason,
         // it's shipped with Windows 10, version 1903(10.0; Build 18362)+
         // Fallback on good ol' CUDA
-        try
+        if (availableProviders.Contains("CUDAExecutionProvider"))
         {
-            sessionOptions.AppendExecutionProvider_CUDA();
-            return "CUDA";
-        }
-        catch (Exception)
-        {
-            _logger.LogWarning("Failed to create CUDA Execution Provider.");
+            try
+            {
+                sessionOptions.AppendExecutionProvider_CUDA();
+                return "CUDA";
+            }
+            catch (Exception)
+            {
+                _logger.LogWarning("Failed to create CUDA Execution Provider.");
+            }
         }
 
         // And, if CUDA fails (or we have an AMD card)
         // Try one more time with MiGraphX
-        try
+        if (availableProviders.Contains("MIGraphXExecutionProvider"))
         {
-            sessionOptions.AppendExecutionProvider_MIGraphX();
-            return "MIGraphX";
-        }
-        catch (Exception)
-        {
-            _logger.LogWarning("Failed to create MIGraphX Execution Provider.");
+            try
+            {
+                sessionOptions.AppendExecutionProvider_MIGraphX();
+                return "MIGraphX";
+            }
+            catch (Exception)
+            {
+                _logger.LogWarning("Failed to create MIGraphX Execution Provider.");
+            }
         }
 
         // Finally, try OpenVINO (for Intel CPUs/GPUs)
-        try
+        if (availableProviders.Contains("OpenVINOExecutionProvider"))
         {
-            sessionOptions.AppendExecutionProvider_OpenVINO();
-            return "OpenVINO";
-        }
-        catch (Exception)
-        {
-            _logger.LogWarning("Failed to create OpenVINO Execution Provider.");
+            try
+            {
+                sessionOptions.AppendExecutionProvider_OpenVINO();
+                return "OpenVINO";
+            }
+            catch (Exception)
+            {
+                _logger.LogWarning("Failed to create OpenVINO Execution Provider.");
+            }
         }
 
         _logger.LogWarning("No GPU acceleration will be applied.");
@@ -255,17 +311,6 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             sessionOptions.AddFreeDimensionOverrideByName("batch_size", 1);
         sessionOptions.InterOpNumThreads = 1;
         sessionOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
-        if (Utils.IsSupportedDesktopOS)
-        {
-            // Two models can run concurrently. Avoid creating one full CPU pool per camera,
-            // but keep helpers ready between operators within a single inference pass.
-            sessionOptions.IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
-            sessionOptions.AddSessionConfigEntry("session.force_spinning_stop", "1");
-        }
-        else
-        {
-            sessionOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
-        }
         sessionOptions.EnableMemoryPattern = true;
         return sessionOptions;
     }
@@ -278,14 +323,19 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
     {
         // Consumers can retain an expression array after the next inference has started.
         float[] output;
-        if (_outputs.Length != 0)
+        if (_ioBinding != null)
         {
-            _session.Run(_runOptions, _inputNames, _inputs, _outputNames, _outputs);
+            _session!.RunWithBinding(_runOptions!, _ioBinding);
+            output = ReadOutput(_outputs[0]);
+        }
+        else if (_outputs.Length != 0)
+        {
+            _session!.Run(_runOptions!, _inputNames, _inputs, _outputNames, _outputs);
             output = ReadOutput(_outputs[0]);
         }
         else
         {
-            using var results = _session.Run(_runOptions, _inputNames, _inputs, _outputNames);
+            using var results = _session!.Run(_runOptions!, _inputNames, _inputs, _outputNames);
             output = ReadOutput(results[0]);
         }
         OutputSize = output.Length;
@@ -294,12 +344,16 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
 
     public void Dispose()
     {
+        _ioBinding?.Dispose();
+        _ioBinding = null;
         foreach (var value in _outputs) value.Dispose();
         foreach (var value in _inputs) value.Dispose();
         _outputs = [];
         _inputs = [];
         _runOptions?.Dispose();
+        _runOptions = null;
         _session?.Dispose();
+        _session = null;
     }
 
     public DenseTensor<float> GetInputTensor()
