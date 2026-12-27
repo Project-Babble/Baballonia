@@ -186,18 +186,7 @@
                              Background="{DynamicResource SliderThumbBackground}"
                              BorderThickness="0"
                              Theme="{StaticResource FluentRangeSliderThumbTheme}"
-                             DataContext="{TemplateBinding LowerSelectedValue}"
-                             Classes="LowerThumbStyle">
-                        <FlyoutBase.AttachedFlyout>
-                          <Flyout FlyoutPresenterClasses="ThumbFlyout"
-                                  Placement="Top"
-                                  ShowMode="TransientWithDismissOnPointerMoveAway">
-                            <TextBlock Text="{Binding #PART_Track.LowerSelectedValue, StringFormat='\{0:0\}'}"
-                                       HorizontalAlignment="Center"
-                                       VerticalAlignment="Center" />
-                          </Flyout>
-                        </FlyoutBase.AttachedFlyout>
-                      </Thumb>
+                             Classes="LowerThumbStyle" />
                     </lp:RangeTrack.LowerThumb>
 
                     <lp:RangeTrack.MiddleThumb>
@@ -210,18 +199,7 @@
                              BorderThickness="0"
                              IsVisible="{TemplateBinding ShowMiddleThumb}"
                              Theme="{StaticResource FluentRangeSliderThumbTheme}"
-                             DataContext="{TemplateBinding MiddleSelectedValue}"
-                             Classes="MiddleThumbStyle">
-                        <FlyoutBase.AttachedFlyout>
-                          <Flyout FlyoutPresenterClasses="ThumbFlyout"
-                                  Placement="Top"
-                                  ShowMode="TransientWithDismissOnPointerMoveAway">
-                            <TextBlock Text="{Binding #PART_Track.MiddleSelectedValue, StringFormat='\{0:0\}'}"
-                                       HorizontalAlignment="Center"
-                                       VerticalAlignment="Center" />
-                          </Flyout>
-                        </FlyoutBase.AttachedFlyout>
-                      </Thumb>
+                             Classes="MiddleThumbStyle" />
                     </lp:RangeTrack.MiddleThumb>
 
 
@@ -234,18 +212,7 @@
                              Background="{DynamicResource SliderThumbBackground}"
                              BorderThickness="0"
                              Theme="{StaticResource FluentRangeSliderThumbTheme}"
-                             DataContext="{TemplateBinding UpperSelectedValue}"
-                             Classes="UpperThumbStyle">
-                        <FlyoutBase.AttachedFlyout>
-                          <Flyout FlyoutPresenterClasses="ThumbFlyout"
-                                  Placement="Top"
-                                  ShowMode="TransientWithDismissOnPointerMoveAway">
-                            <TextBlock Text="{Binding #PART_Track.UpperSelectedValue, StringFormat='\{0:0\}'}"
-                                       HorizontalAlignment="Center"
-                                       VerticalAlignment="Center" />
-                          </Flyout>
-                        </FlyoutBase.AttachedFlyout>
-                      </Thumb>
+                             Classes="UpperThumbStyle" />
                     </lp:RangeTrack.UpperThumb>
                   </lp:RangeTrack>
                 </Grid>
@@ -342,18 +309,7 @@
                              Background="{DynamicResource SliderThumbBackground}"
                              BorderThickness="0"
                              Theme="{StaticResource FluentRangeSliderThumbTheme}"
-                             DataContext="{TemplateBinding LowerSelectedValue}"
-                             Classes="LowerThumbStyle">
-                        <FlyoutBase.AttachedFlyout>
-                          <Flyout FlyoutPresenterClasses="ThumbFlyout"
-                                  Placement="Top"
-                                  ShowMode="TransientWithDismissOnPointerMoveAway">
-                            <TextBlock Text="{Binding #PART_Track.LowerSelectedValue, StringFormat='\{0:0\}'}"
-                                       HorizontalAlignment="Center"
-                                       VerticalAlignment="Center" />
-                          </Flyout>
-                        </FlyoutBase.AttachedFlyout>
-                      </Thumb>
+                             Classes="LowerThumbStyle" />
                     </lp:RangeTrack.LowerThumb>
 
                     <lp:RangeTrack.MiddleThumb>
@@ -365,18 +321,7 @@
                              Background="{DynamicResource SliderThumbBackground}"
                              BorderThickness="0"
                              Theme="{StaticResource FluentRangeSliderThumbTheme}"
-                             DataContext="{TemplateBinding MiddleSelectedValue}"
-                             Classes="MiddleThumbStyle">
-                        <FlyoutBase.AttachedFlyout>
-                          <Flyout FlyoutPresenterClasses="ThumbFlyout"
-                                  Placement="Top"
-                                  ShowMode="TransientWithDismissOnPointerMoveAway">
-                            <TextBlock Text="{Binding #PART_Track.MiddleSelectedValue, StringFormat='\{0:0\}'}"
-                                       HorizontalAlignment="Center"
-                                       VerticalAlignment="Center" />
-                          </Flyout>
-                        </FlyoutBase.AttachedFlyout>
-                      </Thumb>
+                             Classes="MiddleThumbStyle" />
                     </lp:RangeTrack.MiddleThumb>
 
                     <lp:RangeTrack.UpperThumb>
@@ -388,18 +333,7 @@
                              Background="{DynamicResource SliderThumbBackground}"
                              BorderThickness="0"
                              Theme="{StaticResource FluentRangeSliderThumbTheme}"
-                             DataContext="{TemplateBinding UpperSelectedValue}"
-                             Classes="UpperThumbStyle">
-                        <FlyoutBase.AttachedFlyout>
-                          <Flyout FlyoutPresenterClasses="ThumbFlyout"
-                                  Placement="Top"
-                                  ShowMode="TransientWithDismissOnPointerMoveAway">
-                            <TextBlock Text="{Binding #PART_Track.UpperSelectedValue, StringFormat='\{0:0\}'}"
-                                       HorizontalAlignment="Center"
-                                       VerticalAlignment="Center" />
-                          </Flyout>
-                        </FlyoutBase.AttachedFlyout>
-                      </Thumb>
+                             Classes="UpperThumbStyle" />
                     </lp:RangeTrack.UpperThumb>
                   </lp:RangeTrack>
                 </Grid>

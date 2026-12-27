@@ -80,7 +80,7 @@ public sealed class DesktopDeviceEnumerator(ILogger<DesktopDeviceEnumerator> log
 
         while (true)
         {
-            var capture = new VideoCapture(index);
+            using var capture = new VideoCapture(index);
             if (!capture.IsOpened())
             {
                 break;
@@ -109,12 +109,21 @@ public sealed class DesktopDeviceEnumerator(ILogger<DesktopDeviceEnumerator> log
     {
         #if WINDOWS
         var videoInputDevices = DsDevice.GetDevicesOfCat(FilterCategory.VideoInputDevice);
-
-        for (var index = 0; index < videoInputDevices.Length; index++)
+        try
         {
-            var dev = videoInputDevices[index];
-            logger.LogDebug("Found device: {}, ClassId: {}, Path: {}", dev.Name, dev.ClassID, dev.DevicePath);
-            EnsureUniqueKey(cameraDict, dev.Name, index.ToString());
+            for (var index = 0; index < videoInputDevices.Length; index++)
+            {
+                var dev = videoInputDevices[index];
+                logger.LogDebug("Found device: {Name}, ClassId: {ClassId}, Path: {Path}", dev.Name, dev.ClassID, dev.DevicePath);
+                EnsureUniqueKey(cameraDict, dev.Name, index.ToString());
+            }
+        }
+        finally
+        {
+            foreach (var dev in videoInputDevices)
+            {
+                dev?.Dispose();
+            }
         }
         #endif
     }
@@ -131,6 +140,7 @@ public sealed class DesktopDeviceEnumerator(ILogger<DesktopDeviceEnumerator> log
         [DllImport("libudev.so.1")] static extern IntPtr udev_list_entry_get_next(IntPtr listEntry);
         [DllImport("libudev.so.1")] static extern IntPtr udev_list_entry_get_name(IntPtr listEntry);
         [DllImport("libudev.so.1")] static extern IntPtr udev_device_new_from_syspath(IntPtr udev, IntPtr syspath);
+        [DllImport("libudev.so.1")] static extern IntPtr udev_device_unref(IntPtr udevDevice);
         [DllImport("libudev.so.1")] static extern IntPtr udev_device_get_devnode(IntPtr udevDevice);
         [DllImport("libudev.so.1")] static extern IntPtr udev_device_get_property_value(IntPtr udevDevice, [MarshalAs(UnmanagedType.LPUTF8Str)] string property);
         [DllImport("libudev.so.1")] static extern IntPtr udev_enumerate_unref(IntPtr udevEnumerate);
@@ -155,60 +165,72 @@ public sealed class DesktopDeviceEnumerator(ILogger<DesktopDeviceEnumerator> log
                 {
                     var syspath = udev_list_entry_get_name(iter);
                     var udevDevice = udev_device_new_from_syspath(udev, syspath);
-                    var v4L2Device = udev_device_get_devnode(udevDevice);
-
-                    var fd = open(v4L2Device, oRdwr | oNonblock, 0);
-                    if (fd < 0)
+                    if (udevDevice == IntPtr.Zero)
                         continue;
 
                     try
                     {
-                        int result, tries = 0;
-                        do
-                        {
-                            result = ioctl(fd, vidiocQuerycap, ref MemoryMarshal.GetReference(capsStruct));
-                        } while (result != 0 && (Marshal.GetLastPInvokeError() is eintr or eagain or etimedout) && ++tries < 4);
-
-                        if (result < 0)
+                        var v4L2Device = udev_device_get_devnode(udevDevice);
+                        if (v4L2Device == IntPtr.Zero)
                             continue;
+
+                        var fd = open(v4L2Device, oRdwr | oNonblock, 0);
+                        if (fd < 0)
+                            continue;
+
+                        try
+                        {
+                            int result, tries = 0;
+                            do
+                            {
+                                result = ioctl(fd, vidiocQuerycap, ref MemoryMarshal.GetReference(capsStruct));
+                            } while (result != 0 && (Marshal.GetLastPInvokeError() is eintr or eagain or etimedout) && ++tries < 4);
+
+                            if (result < 0)
+                                continue;
+                        }
+                        finally
+                        {
+                            close(fd);
+                        }
+
+                        var caps = (capsStruct[21] & v4L2CapDeviceCaps) != 0 ? capsStruct[22] : capsStruct[21];
+                        if ((caps & v4L2CapVideoCapture) != 0)
+                        {
+                            var devicePath = Marshal.PtrToStringUTF8(v4L2Device)!;
+
+                            // Try to get a friendly name from udev properties
+                            var modelName = udev_device_get_property_value(udevDevice, "ID_MODEL");
+                            var vendorName = udev_device_get_property_value(udevDevice, "ID_VENDOR");
+
+                            var friendlyName = Path.GetFileName(devicePath); // Default to filename
+
+                            if (modelName != IntPtr.Zero)
+                            {
+                                var model = Marshal.PtrToStringUTF8(modelName) ?? "";
+                                var vendor = "";
+
+                                if (vendorName != IntPtr.Zero)
+                                {
+                                    vendor = Marshal.PtrToStringUTF8(vendorName) ?? "";
+                                }
+
+                                if (!string.IsNullOrEmpty(vendor) && !string.IsNullOrEmpty(model))
+                                {
+                                    friendlyName = $"{vendor} {model} ({Path.GetFileName(devicePath)})";
+                                }
+                                else if (!string.IsNullOrEmpty(model))
+                                {
+                                    friendlyName = $"{model} ({Path.GetFileName(devicePath)})";
+                                }
+                            }
+
+                            EnsureUniqueKey(cameraDict, friendlyName, devicePath);
+                        }
                     }
                     finally
                     {
-                        close(fd);
-                    }
-
-                    var caps = (capsStruct[21] & v4L2CapDeviceCaps) != 0 ? capsStruct[22] : capsStruct[21];
-                    if ((caps & v4L2CapVideoCapture) != 0)
-                    {
-                        var devicePath = Marshal.PtrToStringUTF8(v4L2Device)!;
-
-                        // Try to get a friendly name from udev properties
-                        var modelName = udev_device_get_property_value(udevDevice, "ID_MODEL");
-                        var vendorName = udev_device_get_property_value(udevDevice, "ID_VENDOR");
-
-                        var friendlyName = Path.GetFileName(devicePath); // Default to filename
-
-                        if (modelName != IntPtr.Zero)
-                        {
-                            var model = Marshal.PtrToStringUTF8(modelName) ?? "";
-                            var vendor = "";
-
-                            if (vendorName != IntPtr.Zero)
-                            {
-                                vendor = Marshal.PtrToStringUTF8(vendorName) ?? "";
-                            }
-
-                            if (!string.IsNullOrEmpty(vendor) && !string.IsNullOrEmpty(model))
-                            {
-                                friendlyName = $"{vendor} {model} ({Path.GetFileName(devicePath)})";
-                            }
-                            else if (!string.IsNullOrEmpty(model))
-                            {
-                                friendlyName = $"{model} ({Path.GetFileName(devicePath)})";
-                            }
-                        }
-
-                        EnsureUniqueKey(cameraDict, friendlyName, devicePath);
+                        udev_device_unref(udevDevice);
                     }
                 }
             }
@@ -216,7 +238,8 @@ public sealed class DesktopDeviceEnumerator(ILogger<DesktopDeviceEnumerator> log
             {
                 if (enumerate != IntPtr.Zero)
                     udev_enumerate_unref(enumerate);
-                udev_unref(udev);
+                if (udev != IntPtr.Zero)
+                    udev_unref(udev);
             }
         }
         catch (Exception ex)

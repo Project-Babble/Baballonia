@@ -11,8 +11,11 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
 {
     private static readonly VideoCaptureAPIs PreferredBackend;
     private readonly object _lifecycle = new();
+    private readonly ManualResetEventSlim _stopSignal = new(false);
     private Thread? _reader;
     private volatile bool _stopRequested;
+
+    protected override bool EnableMatRecycling => true;
 
     static OpenCvCapture()
     {
@@ -44,6 +47,7 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
             if (IsDisposed) return Task.FromResult(false);
             if (_reader?.IsAlive == true) return Task.FromResult(IsReady);
             _stopRequested = false;
+            _stopSignal.Reset();
             var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _reader = new Thread(() => ReadFrames(opened)) { IsBackground = true, Name = "OpenCV capture" };
             _reader.Start();
@@ -68,16 +72,22 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
 
             // Some streaming sources only start delivering after the first Read.
             capture.ConvertRgb = true;
+            capture.BufferSize = 1;
             opened.TrySetResult(true);
+
+            const int initialBackoffMs = 10;
+            const int maxBackoffMs = 250;
+            var backoffMs = initialBackoffMs;
             while (!_stopRequested)
             {
-                // Reuse the empty destination while disconnected. A successful hand-off
-                // gives the consumer exclusive ownership and requires a new destination.
-                frame ??= new Mat();
+                // Reuse an empty or recycled destination when available. A successful hand-off
+                // gives the consumer exclusive ownership until recycled back.
+                frame ??= RentRecycledMat() ?? new Mat();
                 try
                 {
                     if (capture.Read(frame) && !frame.Empty() && !_stopRequested)
                     {
+                        backoffMs = initialBackoffMs;
                         IsReady = true;
                         SetRawMat(frame);
                         frame = null;
@@ -88,8 +98,25 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
                 {
                     if (IsReady) Logger.LogWarning(ex, "Camera read failed");
                 }
-                IsReady = false;
-                if (!_stopRequested) Thread.Sleep(10); // A disconnected camera can fail immediately.
+
+                if (IsReady)
+                {
+                    IsReady = false;
+                    ClearRawMat();
+                }
+
+                if (!_stopRequested)
+                {
+                    try
+                    {
+                        _stopSignal.Wait(backoffMs);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    backoffMs = Math.Min(maxBackoffMs, backoffMs * 2);
+                }
             }
         }
         catch (Exception ex)
@@ -110,6 +137,7 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
         lock (_lifecycle)
         {
             _stopRequested = true;
+            _stopSignal.Set();
             IsReady = false;
             // Native drivers can block indefinitely. The background reader closes the handle on exit.
             return Task.FromResult(_reader == null || _reader.Join(250));
@@ -119,6 +147,13 @@ public sealed class OpenCvCapture(string source, ILogger<OpenCvCapture> logger) 
     public override void Dispose()
     {
         if (!_stopRequested) StopCapture();
+        lock (_lifecycle)
+        {
+            if (_reader?.IsAlive != true)
+            {
+                _stopSignal.Dispose();
+            }
+        }
         base.Dispose();
     }
 }

@@ -1,6 +1,6 @@
 ﻿namespace Baballonia.Services.Calibration;
 
-public class CalibrationParameter
+public sealed class CalibrationParameter
 {
     public float Lower { get; set; } = 0f;
     public float Upper { get; set; } = 1f;

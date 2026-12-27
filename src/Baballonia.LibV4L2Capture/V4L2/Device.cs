@@ -87,11 +87,63 @@ public class Device : IDisposable {
             return indexA.CompareTo(indexB);
         });
 
-        var pixelFormat = formats[0].pixelformat;
-        device.SetFormat(SelectFormat(pixelFormat, device.GetCurrentFormat().pix,
-            device.EnumerateFrameSizes(pixelFormat), device.EnumerateFrameIntervals));
+        var current = device.GetCurrentFormat().pix;
+        Data.v4l2_frmivalenum best = default;
+        var hasBest = false;
+        double bestFps = -1;
+        ulong bestResolution = 0;
+
+        foreach (var fmt in formats)
+        {
+            var pixelFormat = fmt.pixelformat;
+            var candidate = SelectFormat(pixelFormat, current,
+                device.EnumerateFrameSizes(pixelFormat), device.EnumerateFrameIntervals);
+            var fps = GetIntervalFps(candidate);
+            var resolution = (ulong)candidate.width * candidate.height;
+
+            if (!hasBest)
+            {
+                best = candidate;
+                bestFps = fps;
+                bestResolution = resolution;
+                hasBest = true;
+                continue;
+            }
+
+            if (fps > bestFps + 0.001)
+            {
+                best = candidate;
+                bestFps = fps;
+                bestResolution = resolution;
+            }
+            else if (Math.Abs(fps - bestFps) <= 0.001 && fps > 0)
+            {
+                const ulong modestResolutionLimit = 640UL * 480UL;
+                var candidatePreferYuyv = pixelFormat == v4l2_pix_fmt.V4L2_PIX_FMT_YUYV && resolution <= modestResolutionLimit;
+                var bestPreferYuyv = best.pixel_format == v4l2_pix_fmt.V4L2_PIX_FMT_YUYV && bestResolution <= modestResolutionLimit;
+                if ((candidatePreferYuyv && !bestPreferYuyv) ||
+                    (candidatePreferYuyv == bestPreferYuyv && resolution > bestResolution))
+                {
+                    best = candidate;
+                    bestFps = fps;
+                    bestResolution = resolution;
+                }
+            }
+        }
+
+        device.SetFormat(best);
         return device;
     }
+
+    private static double GetIntervalFps(Data.v4l2_frmivalenum interval) => interval.type switch
+    {
+        v4l2_frmivaltypes.V4L2_FRMIVAL_TYPE_DISCRETE when interval.discrete.numerator > 0
+            => (double)interval.discrete.denominator / interval.discrete.numerator,
+        v4l2_frmivaltypes.V4L2_FRMIVAL_TYPE_CONTINUOUS or v4l2_frmivaltypes.V4L2_FRMIVAL_TYPE_STEPWISE
+            when interval.stepwise.min.numerator > 0
+            => (double)interval.stepwise.min.denominator / interval.stepwise.min.numerator,
+        _ => 0
+    };
 
     internal static Data.v4l2_frmivalenum SelectFormat(v4l2_pix_fmt pixelFormat, Data.v4l2_pix_format current,
         IEnumerable<Data.v4l2_frmsizeenum> sizes,
@@ -201,6 +253,21 @@ public class Device : IDisposable {
             throw new NotSupportedException($"Camera negotiated unsupported pixel format {fmt.pix.pixelformat}");
 
         CurrentFormat = fmt;
+
+        if (format.type != 0)
+        {
+            var timePerFrame = format.type == v4l2_frmivaltypes.V4L2_FRMIVAL_TYPE_DISCRETE
+                ? format.discrete
+                : format.stepwise.min;
+            if (timePerFrame.numerator > 0 && timePerFrame.denominator > 0)
+            {
+                Data.v4l2_streamparm parm = default;
+                parm.type = v4l2_buf_type.V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                parm.capture.timeperframe = timePerFrame;
+                // Best-effort: some drivers do not support VIDIOC_S_PARM.
+                NativeMethods.v4l2_ioctl_safe(_fileDescriptor, Ioctl.VIDIOC_S_PARM, ref parm);
+            }
+        }
     }
 
     public List<Data.v4l2_frmsizeenum> EnumerateFrameSizes(v4l2_pix_fmt pixelformat)

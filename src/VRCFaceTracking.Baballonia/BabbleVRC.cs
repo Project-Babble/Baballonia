@@ -30,6 +30,7 @@ public class BabbleVrc : ExtTrackingModule
 
     private readonly object requestLock = new();
     private readonly ManualResetEventSlim requestReceived = new();
+    private readonly ManualResetEventSlim teardownEvent = new();
     private (bool Eye, bool Face)? startupRequest;   // the latest request while Initialize waits
     private (bool Eye, bool Face)? initRequest;      // the request Initialize used; null while it waits
     private volatile bool reinitRequested;
@@ -48,6 +49,7 @@ public class BabbleVrc : ExtTrackingModule
             linkHasClaims = reinitRequested = false;
             linkReconnectUntil = 0;
             requestReceived.Reset();
+            teardownEvent.Reset();
         }
 
         // Register before the listener starts so even a single startup request can be honored.
@@ -64,7 +66,7 @@ public class BabbleVrc : ExtTrackingModule
         if (babbleLink != null)
         {
             var osc = babbleOSC;
-            babbleLink.ValueReceived += (address, value) => osc.Apply(address, value, fromLink: true);
+            babbleLink.OscTarget = osc;
             babbleLink.SessionEnded += () =>
             {
                 lock (requestLock)
@@ -222,6 +224,7 @@ public class BabbleVrc : ExtTrackingModule
 
     public override void Teardown()
     {
+        teardownEvent.Set();
         babbleLink?.Teardown();
         babbleLink = null;
         babbleOSC?.Teardown();
@@ -230,6 +233,6 @@ public class BabbleVrc : ExtTrackingModule
 
     public override void Update()
     {
-        Thread.Sleep(10);
+        teardownEvent.Wait(250);
     }
 }

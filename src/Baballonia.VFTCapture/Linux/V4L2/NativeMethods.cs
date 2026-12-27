@@ -15,6 +15,8 @@ internal static class NativeMethods {
     [DllImport("libv4l2.so.0", SetLastError = true, CallingConvention = CallingConvention.Cdecl)]
     public static extern int v4l2_read(int fd, byte[] buffer, int size);
 
+    private const int EINTR = 4;
+
     public static int v4l2_ioctl_safe<T>(int fd, uint request, ref T arg)
         where T : unmanaged
     {
@@ -22,7 +24,12 @@ internal static class NativeMethods {
         {
             fixed (T* p = &arg)
             {
-                return v4l2_ioctl(fd, request, (IntPtr)p);
+                int ret;
+                do
+                {
+                    ret = v4l2_ioctl(fd, request, (IntPtr)p);
+                } while (ret == -1 && Marshal.GetLastPInvokeError() == EINTR);
+                return ret;
             }
         }
     }

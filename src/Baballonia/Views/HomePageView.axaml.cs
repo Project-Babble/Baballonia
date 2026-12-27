@@ -4,6 +4,7 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.VisualTree;
 using Baballonia.Contracts;
+using Baballonia.Controls;
 using Baballonia.Helpers;
 using Baballonia.ViewModels.SplitViewPane;
 using System;
@@ -16,6 +17,7 @@ namespace Baballonia.Views;
 public partial class HomePageView : ViewBase
 {
     private bool _isLayoutUpdating;
+    private bool? _isVerticalLayout;
     private Window? _previewWindow;
     private HomePageViewModel? _previewModel;
     private Rect? _faceViewport, _leftViewport, _rightViewport;
@@ -52,9 +54,12 @@ public partial class HomePageView : ViewBase
             {
                 if (this.GetVisualRoot() is not Window window) return;
 
+                var isVertical = window.ClientSize.Width < Utils.MobileWidth;
+                if (_isVerticalLayout == isVertical) return;
+                _isVerticalLayout = isVertical;
+
                 var camerasGrid = this.FindControl<Grid>("CameraControlsGrid");
                 var eyesGrid = this.FindControl<Grid>("EyesGrid");
-                var isVertical = window.ClientSize.Width < Utils.MobileWidth;
 
                 // Clear existing row/column definitions
                 camerasGrid!.RowDefinitions.Clear();
@@ -181,6 +186,13 @@ public partial class HomePageView : ViewBase
         };
     }
 
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == IsVisibleProperty)
+            UpdatePreviewVisibility();
+    }
+
     private void OnPreviewWindowChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
         if (e.Property == Window.WindowStateProperty || e.Property == IsVisibleProperty)
@@ -190,8 +202,8 @@ public partial class HomePageView : ViewBase
     private void UpdatePreviewVisibility()
     {
         // Tracking keeps running when the desktop window is minimized or hidden in the tray.
-        var visible = _previewWindow == null ||
-                      (_previewWindow.IsVisible && _previewWindow.WindowState != WindowState.Minimized);
+        var visible = IsVisible && (_previewWindow == null ||
+                      (_previewWindow.IsVisible && _previewWindow.WindowState != WindowState.Minimized));
         _previewModel?.SetPreviewActive(
             visible && InViewport(FaceViewBox.Bounds.Size, _faceViewport),
             visible && InViewport(LeftViewBox.Bounds.Size, _leftViewport),
@@ -204,7 +216,7 @@ public partial class HomePageView : ViewBase
         viewport == null || size.Width <= 0 || size.Height <= 0 ||
         new Rect(size).Intersects(viewport.Value);
 
-    private void SetupCropEvents(HomePageViewModel.CameraControllerModel model, Image image)
+    private void SetupCropEvents(HomePageViewModel.CameraControllerModel model, CameraPreviewImage image)
     {
         if (DataContext is not HomePageViewModel vm) return;
 
@@ -291,8 +303,8 @@ public partial class HomePageView : ViewBase
 
         try
         {
-            var cameras = _deviceEnumerator.UpdateCameras();
-            var friendlyNames = cameras.Keys.ToArray();
+            var friendlyNames = await Task.Run(() => _deviceEnumerator.UpdateCameras().Keys.ToArray());
+            if (!IsLoaded || DataContext != vm) return;
 
             vm.LeftCamera.UpdateCameraDropDown(friendlyNames);
             vm.RightCamera.UpdateCameraDropDown(friendlyNames);
@@ -301,8 +313,10 @@ public partial class HomePageView : ViewBase
         catch (Exception)
         {
         }
-
-        RefreshDevicesText.IsEnabled = true;
+        finally
+        {
+            RefreshDevicesText.IsEnabled = true;
+        }
     }
 
     private async void EyeModelLoad(object? sender, RoutedEventArgs e)

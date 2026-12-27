@@ -1,76 +1,93 @@
 ﻿using System;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace Baballonia.Helpers
 {
     public class JsonExtractor
     {
-        private StringBuilder _buffer = new StringBuilder();
-        private int _lastScannedIndex = 0;
+        private readonly StringBuilder _buffer = new();
+        private int _lastScannedIndex;
+        private bool _needsScan;
 
         public JsonDocument ReadUntilValidJson(Func<string> readLineFunction, TimeSpan timeout)
         {
-
-            var startTime = DateTime.Now;
+            var startTicks = Stopwatch.GetTimestamp();
             while (true)
             {
-                if (DateTime.Now - startTime > timeout)
+                if (Stopwatch.GetElapsedTime(startTicks) > timeout)
                     throw new TimeoutException("Timeout reached");
 
-                var content = _buffer.ToString();
-
-                var start = -1;
-                var braceDepth = 0;
-
-                for (var i = _lastScannedIndex; i < content.Length; i++)
+                if (_buffer.Length > 0 && _needsScan)
                 {
-                    if (content[i] == '{')
+                    var content = _buffer.ToString();
+
+                    var start = -1;
+                    var braceDepth = 0;
+
+                    for (var i = _lastScannedIndex; i < content.Length; i++)
                     {
-                        if (braceDepth == 0)
-                            start = i;
-                        braceDepth++;
+                        if (content[i] == '{')
+                        {
+                            if (braceDepth == 0)
+                                start = i;
+                            braceDepth++;
+                        }
+                        else if (content[i] == '}')
+                        {
+                            braceDepth--;
+                            if (braceDepth != 0 || start == -1) continue;
+
+                            var length = i - start + 1;
+                            var candidateStr = content.Substring(start, length);
+
+                            var candidate = TryParseJson(candidateStr);
+                            if (candidate == null) continue;
+
+                            _buffer.Remove(0, i + 1);
+                            _lastScannedIndex = 0;
+                            _needsScan = _buffer.Length > 0;
+                            return candidate;
+                        }
                     }
-                    else if (content[i] == '}')
-                    {
-                        braceDepth--;
-                        if (braceDepth != 0 || start == -1) continue;
 
-                        var lenghh = i - start + 1;
-                        var candidatestr = content.Substring(start, lenghh);
-
-                        var candidate = TryParseJson(candidatestr);
-                        if (candidate == null) continue;
-
-                        _buffer.Remove(0, i + 1);
-                        _lastScannedIndex = 0;
-                        return candidate;
-                    }
-
+                    _lastScannedIndex = Math.Max(0, content.Length - 1);
+                    _needsScan = false;
                 }
-                _lastScannedIndex = Math.Max(0, content.Length - 1);
 
                 // Only read if buffer was processed and still no JSON
                 var line = readLineFunction();
-                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    var remaining = timeout - Stopwatch.GetElapsedTime(startTicks);
+                    if (remaining <= TimeSpan.Zero)
+                        throw new TimeoutException("Timeout reached");
+
+                    var sleepMs = remaining.TotalMilliseconds < 5
+                        ? Math.Max(1, (int)remaining.TotalMilliseconds)
+                        : 5;
+                    Thread.Sleep(sleepMs);
+                    continue;
+                }
 
                 _buffer.Append(line);
                 _lastScannedIndex = 0;
+                _needsScan = true;
             }
         }
 
-        private JsonDocument? TryParseJson(string input)
+        private static JsonDocument? TryParseJson(string input)
         {
             try
             {
-                var res = JsonDocument.Parse(input);
-                return res;
+                return JsonDocument.Parse(input);
             }
             catch
             {
                 return null;
             }
         }
-
     }
 }

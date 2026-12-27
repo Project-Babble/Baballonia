@@ -11,6 +11,7 @@ namespace Baballonia.Desktop.Calibration;
 internal static class EyeCaptureFile
 {
     public static readonly TimeSpan CameraTimeout = TimeSpan.FromSeconds(3);
+    internal static readonly int[] JpegParams = [(int)ImwriteFlags.JpegQuality, 85];
 
     public static void SaveCapture(string path, List<Frame> frames, ulong lastCameraFrame)
     {
@@ -37,7 +38,31 @@ internal static class EyeCaptureFile
         }
         finally
         {
-            File.Delete(temporary);
+            if (File.Exists(temporary))
+                File.Delete(temporary);
+        }
+    }
+
+    public static void Save(string path, Action<Stream> write)
+    {
+        var destination = Path.Combine(Utils.ModelDataDirectory, path);
+        var temporary = destination + "." + Path.GetRandomFileName();
+        try
+        {
+            Directory.CreateDirectory(Directory.GetParent(temporary)!.ToString());
+            using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None,
+                       256 * 1024, FileOptions.SequentialScan))
+            {
+                write(stream);
+            }
+            if (new FileInfo(temporary).Length == 0)
+                throw new InvalidDataException(Assets.Resources.Home_Face_Capture_Camera_Not_Running);
+            File.Move(temporary, destination, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+                File.Delete(temporary);
         }
     }
 }
@@ -49,7 +74,7 @@ public class PositionalBinCollector(uint headerFlags)
     // The overlay deliberately withholds gaze labels when the headset is still.
     // Camera activity must include the frames omitted from the training set.
     private ulong _lastCameraFrame;
-    internal void OnCameraFrame() => _lastCameraFrame = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    internal void OnCameraFrame() => Volatile.Write(ref _lastCameraFrame, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     private HmdPositionalDataPacket? _latestPosData;
 
     public void UpdatePositionalData(HmdPositionalDataPacket posData)
@@ -59,7 +84,7 @@ public class PositionalBinCollector(uint headerFlags)
 
     CaptureFrameHeader GenerateHeader(HmdPositionalDataPacket positionalData)
     {
-        var time = (ulong)DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        var time = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         return new CaptureFrameHeader
         {
             RoutineState = headerFlags,
@@ -85,9 +110,8 @@ public class PositionalBinCollector(uint headerFlags)
         if (posData == null)
             return null;
 
-        const int jpegQuality = 85;
-        Cv2.ImEncode(".jpg", left, out var leftBuf, [(int)ImwriteFlags.JpegQuality, jpegQuality]);
-        Cv2.ImEncode(".jpg", right, out var rightBuf, [(int)ImwriteFlags.JpegQuality, jpegQuality]);
+        Cv2.ImEncode(".jpg", left, out var leftBuf, EyeCaptureFile.JpegParams);
+        Cv2.ImEncode(".jpg", right, out var rightBuf, EyeCaptureFile.JpegParams);
 
         var header = GenerateHeader(posData);
 
@@ -119,7 +143,7 @@ public class PositionalBinCollector(uint headerFlags)
             _frames.Clear();
         }
 
-        EyeCaptureFile.SaveCapture(path, copy, _lastCameraFrame);
+        EyeCaptureFile.SaveCapture(path, copy, Volatile.Read(ref _lastCameraFrame));
     }
 }
 public class BinCollector(uint headerFlags)
@@ -133,7 +157,7 @@ public class BinCollector(uint headerFlags)
 
     private CaptureFrameHeader GenerateHeader()
     {
-        var time = (ulong)DateTimeOffset.Now.ToUnixTimeMilliseconds();
+        var time = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         return new CaptureFrameHeader
         {
             RoutineState = headerFlags,
@@ -154,9 +178,8 @@ public class BinCollector(uint headerFlags)
 
     public Frame AddFrame(Mat left, Mat right)
     {
-        const int jpegQuality = 85;
-        Cv2.ImEncode(".jpg", left, out var leftBuf, [(int)ImwriteFlags.JpegQuality, jpegQuality]);
-        Cv2.ImEncode(".jpg", right, out var rightBuf, [(int)ImwriteFlags.JpegQuality, jpegQuality]);
+        Cv2.ImEncode(".jpg", left, out var leftBuf, EyeCaptureFile.JpegParams);
+        Cv2.ImEncode(".jpg", right, out var rightBuf, EyeCaptureFile.JpegParams);
 
         var header = GenerateHeader();
 

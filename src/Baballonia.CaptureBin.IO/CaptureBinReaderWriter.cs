@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace Baballonia.CaptureBin.IO;
@@ -10,7 +11,17 @@ namespace Baballonia.CaptureBin.IO;
 /// </summary>
 public static class CaptureBin
 {
+    private const int FileBufferSize = 256 * 1024;
+    private const uint MaxJpegLength = 100 * 1024 * 1024u;
     private static readonly int HeaderSize = Marshal.SizeOf<CaptureFrameHeader>();
+
+    public delegate void HeaderTransform(ref CaptureFrameHeader header);
+
+    private static FileStream OpenSequentialRead(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileBufferSize, FileOptions.SequentialScan);
+
+    private static FileStream OpenSequentialWrite(string path) =>
+        new(path, FileMode.Create, FileAccess.Write, FileShare.None, FileBufferSize, FileOptions.SequentialScan);
 
     /// <summary>
     /// Enumerate frames from a .bin stream. Stops at EOF or first malformed record.
@@ -29,10 +40,10 @@ public static class CaptureBin
             if (read == 0) yield break; // EOF cleanly at record boundary
             if (read < headerBytes.Length) break;
 
-            var header = BytesToStruct<CaptureFrameHeader>(headerBytes);
+            var header = MemoryMarshal.Read<CaptureFrameHeader>(headerBytes);
 
             // Basic sanity checks
-            if (header.JpegDataLeftLength > 100 * 1024 * 1024u || header.JpegDataRightLength > 100 * 1024 * 1024u)
+            if (header.JpegDataLeftLength > MaxJpegLength || header.JpegDataRightLength > MaxJpegLength)
                 break;
 
             var left = ReadBytes(stream, (int)header.JpegDataLeftLength);
@@ -65,6 +76,27 @@ public static class CaptureBin
     }
 
     /// <summary>
+    /// Append a single frame record to a writable stream without requiring a <see cref="Frame"/> wrapper.
+    /// </summary>
+    public static void WriteFrame(Stream stream, in CaptureFrameHeader header, ReadOnlySpan<byte> leftJpeg, ReadOnlySpan<byte> rightJpeg)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        Span<byte> headerBytes = stackalloc byte[HeaderSize];
+
+        var updatedHeader = header;
+        updatedHeader.JpegDataLeftLength = (uint)leftJpeg.Length;
+        updatedHeader.JpegDataRightLength = (uint)rightJpeg.Length;
+
+        MemoryMarshal.Write(headerBytes, in updatedHeader);
+        stream.Write(headerBytes);
+
+        if (!leftJpeg.IsEmpty)
+            stream.Write(leftJpeg);
+        if (!rightJpeg.IsEmpty)
+            stream.Write(rightJpeg);
+    }
+
+    /// <summary>
     /// Append a single frame record to a writable stream. Lets long captures stream to disk
     /// instead of holding every frame in memory.
     /// </summary>
@@ -72,19 +104,11 @@ public static class CaptureBin
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(f);
-        Span<byte> headerBytes = stackalloc byte[HeaderSize];
-
-        var header = f.Header;
-        header.JpegDataLeftLength = (uint)(f.LeftJpeg?.Length ?? 0);
-        header.JpegDataRightLength = (uint)(f.RightJpeg?.Length ?? 0);
-
-        MemoryMarshal.Write(headerBytes, in header);
-        stream.Write(headerBytes);
-
-        if (header.JpegDataLeftLength > 0 && f.LeftJpeg != null)
-            stream.Write(f.LeftJpeg, 0, f.LeftJpeg.Length);
-        if (header.JpegDataRightLength > 0 && f.RightJpeg != null)
-            stream.Write(f.RightJpeg, 0, f.RightJpeg.Length);
+        WriteFrame(
+            stream,
+            in f.Header,
+            f.LeftJpeg is not null ? f.LeftJpeg : ReadOnlySpan<byte>.Empty,
+            f.RightJpeg is not null ? f.RightJpeg : ReadOnlySpan<byte>.Empty);
     }
 
     /// <summary>
@@ -92,16 +116,98 @@ public static class CaptureBin
     /// </summary>
     public static List<Frame> ReadAll(string path)
     {
-        using var fs = File.OpenRead(path);
+        using var fs = OpenSequentialRead(path);
         return Read(fs).ToList();
     }
 
     /// <summary>Stream a capture for training, rejecting incomplete records.</summary>
     public static IEnumerable<Frame> ReadCompleteFrames(string path)
     {
-        using var fs = File.OpenRead(path);
+        using var fs = OpenSequentialRead(path);
         foreach (var frame in Read(fs, requireComplete: true))
             yield return frame;
+    }
+
+    /// <summary>
+    /// Stream complete capture records directly from <paramref name="inputPath"/> into <paramref name="output"/>
+    /// using a pooled transfer buffer without allocating per-frame objects or JPEG arrays.
+    /// Throws <see cref="InvalidDataException"/> on any truncated or corrupt record.
+    /// </summary>
+    public static int CopyCompleteFrames(
+        string inputPath,
+        Stream output,
+        HeaderTransform? transformHeader = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(inputPath);
+        ArgumentNullException.ThrowIfNull(output);
+        if (!output.CanWrite) throw new ArgumentException(@"Stream not writable", nameof(output));
+
+        using var input = OpenSequentialRead(inputPath);
+        return CopyCompleteFrames(input, output, transformHeader, cancellationToken);
+    }
+
+    /// <summary>
+    /// Stream complete capture records directly from <paramref name="input"/> into <paramref name="output"/>
+    /// using a pooled transfer buffer without allocating per-frame objects or JPEG arrays.
+    /// Throws <see cref="InvalidDataException"/> on any truncated or corrupt record.
+    /// </summary>
+    public static int CopyCompleteFrames(
+        Stream input,
+        Stream output,
+        HeaderTransform? transformHeader = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
+        if (!input.CanRead) throw new ArgumentException(@"Stream not readable", nameof(input));
+        if (!output.CanWrite) throw new ArgumentException(@"Stream not writable", nameof(output));
+
+        Span<byte> headerBytes = stackalloc byte[HeaderSize];
+        var copyBuffer = ArrayPool<byte>.Shared.Rent(FileBufferSize);
+        try
+        {
+            var frameCount = 0;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var read = FillBuffer(input, headerBytes);
+                if (read == 0)
+                    return frameCount;
+                if (read < HeaderSize)
+                    throw new InvalidDataException("Incomplete or invalid capture record.");
+
+                var header = MemoryMarshal.Read<CaptureFrameHeader>(headerBytes);
+                if (header.JpegDataLeftLength > MaxJpegLength || header.JpegDataRightLength > MaxJpegLength)
+                    throw new InvalidDataException("Incomplete or invalid capture record.");
+
+                if (transformHeader != null)
+                {
+                    transformHeader(ref header);
+                    MemoryMarshal.Write(headerBytes, in header);
+                }
+
+                output.Write(headerBytes);
+
+                var payloadRemaining = (long)header.JpegDataLeftLength + header.JpegDataRightLength;
+                while (payloadRemaining > 0)
+                {
+                    var toRead = (int)Math.Min(copyBuffer.Length, payloadRemaining);
+                    var n = input.Read(copyBuffer, 0, toRead);
+                    if (n <= 0)
+                        throw new InvalidDataException("Incomplete or invalid capture record.");
+                    output.Write(copyBuffer, 0, n);
+                    payloadRemaining -= n;
+                }
+
+                frameCount++;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(copyBuffer);
+        }
     }
 
     /// <summary>
@@ -111,7 +217,7 @@ public static class CaptureBin
     {
         // this throws if for some reason there is no parent dir for "path"
         Directory.CreateDirectory(Directory.GetParent(path)!.ToString());
-        using var fs = File.Open(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var fs = OpenSequentialWrite(path);
         Write(fs, frames);
     }
 
@@ -124,18 +230,24 @@ public static class CaptureBin
         ArgumentNullException.ThrowIfNull(inputPaths);
         if (inputPaths.Length == 0) throw new ArgumentException(@"No input files provided", nameof(inputPaths));
 
-        using var outStream = File.Open(outputPath, FileMode.Create, FileAccess.Write, FileShare.None);
-        var buffer = new byte[1024 * 1024];
-
-        foreach (var inPath in inputPaths)
+        using var outStream = OpenSequentialWrite(outputPath);
+        var buffer = ArrayPool<byte>.Shared.Rent(FileBufferSize);
+        try
         {
-            if (string.IsNullOrWhiteSpace(inPath)) continue;
-            using var inStream = File.OpenRead(inPath);
-            int read;
-            while ((read = inStream.Read(buffer, 0, buffer.Length)) > 0)
+            foreach (var inPath in inputPaths)
             {
-                outStream.Write(buffer, 0, read);
+                if (string.IsNullOrWhiteSpace(inPath)) continue;
+                using var inStream = OpenSequentialRead(inPath);
+                int read;
+                while ((read = inStream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    outStream.Write(buffer, 0, read);
+                }
             }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -149,19 +261,6 @@ public static class CaptureBin
             total += n;
         }
         return total;
-    }
-
-    private static T BytesToStruct<T>(byte[] data) where T : struct
-    {
-        var handle = GCHandle.Alloc(data, GCHandleType.Pinned);
-        try
-        {
-            return Marshal.PtrToStructure<T>(handle.AddrOfPinnedObject());
-        }
-        finally
-        {
-            handle.Free();
-        }
     }
 
     private static byte[]? ReadBytes(Stream s, int length)

@@ -12,10 +12,14 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
     private static readonly TrackerPower Power = new(
         () => WindowsUsbCommunicator.activate_tracker(0),
         () => WindowsUsbCommunicator.deactivate_tracker(0));
+    private static readonly int[] FailureBackoffMs = [10, 20, 50, 100];
 
     private readonly object _lifecycle = new();
+    private readonly ManualResetEventSlim _stopSignal = new(false);
     private Thread? _reader;
     private volatile bool _stopRequested;
+
+    protected override bool EnableMatRecycling => true;
 
     public override Task<bool> StartCapture()
     {
@@ -24,6 +28,7 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
             if (IsDisposed) return Task.FromResult(false);
             if (_reader?.IsAlive == true) return Task.FromResult(IsReady);
             _stopRequested = false;
+            _stopSignal.Reset();
             var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _reader = new Thread(() => ReadFrames(opened)) { IsBackground = true, Name = "VFT capture" };
             _reader.Start();
@@ -40,14 +45,21 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
             registered = true;
             if (_stopRequested) return;
             using var capture = int.TryParse(Source, out var index)
-                ? VideoCapture.FromCamera(index, VideoCaptureAPIs.MSMF)
+                ? new VideoCapture(index, VideoCaptureAPIs.MSMF,
+                    [
+                        (int)VideoCaptureProperties.ConvertRgb, 0,
+                        (int)VideoCaptureProperties.HwAcceleration, (int)VideoAccelerationType.None
+                    ])
                 : new VideoCapture(Source);
             if (_stopRequested || !capture.IsOpened()) return;
             capture.ConvertRgb = false;
+            capture.BufferSize = 1;
 
             using var original = new Mat();
             using var processor = new VFTCommon.FrameProcessor();
             opened.TrySetResult(true);
+
+            var backoffIndex = 0;
             while (!_stopRequested)
             {
                 try
@@ -55,7 +67,9 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
                     if (capture.Read(original) && original.IsContinuous() &&
                         original.Total() * original.ElemSize() >= 400 * 400 * 2 && !_stopRequested)
                     {
-                        var frame = processor.Process(original.Data, 400, 400 * 2);
+                        backoffIndex = 0;
+                        processor.Extract(original.Data, 400, 400 * 2);
+                        var frame = processor.Finish(RentRecycledMat());
                         IsReady = true;
                         SetRawMat(frame);
                         continue;
@@ -65,8 +79,26 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
                 {
                     if (IsReady) Logger.LogWarning(ex, "VFT camera read failed");
                 }
-                IsReady = false;
-                if (!_stopRequested) Thread.Sleep(10);
+
+                if (IsReady)
+                {
+                    IsReady = false;
+                    ClearRawMat();
+                }
+
+                if (!_stopRequested)
+                {
+                    var delayMs = FailureBackoffMs[backoffIndex];
+                    if (backoffIndex < FailureBackoffMs.Length - 1) backoffIndex++;
+                    try
+                    {
+                        _stopSignal.Wait(delayMs);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -91,6 +123,7 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
         lock (_lifecycle)
         {
             _stopRequested = true;
+            _stopSignal.Set();
             IsReady = false;
             // Only the reader may release the native handle, even if a driver blocks on Read.
             return Task.FromResult(_reader == null || _reader.Join(250));
@@ -100,6 +133,13 @@ public sealed class WindowsVftCapture(string source, ILogger logger) : Capture(s
     public override void Dispose()
     {
         if (!_stopRequested) StopCapture();
+        lock (_lifecycle)
+        {
+            if (_reader?.IsAlive != true)
+            {
+                _stopSignal.Dispose();
+            }
+        }
         base.Dispose();
     }
 }

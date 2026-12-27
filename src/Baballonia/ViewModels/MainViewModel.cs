@@ -7,7 +7,9 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.DependencyInjection;
 using CommunityToolkit.Mvvm.Input;
 using CommunityToolkit.Mvvm.Messaging;
+using Microsoft.Extensions.DependencyInjection;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
@@ -83,15 +85,13 @@ public partial class MainViewModel : ViewModelBase
         if (tmp is IDisposable disposable)
             disposable.Dispose();
     }
+    private static readonly ConcurrentDictionary<Type, ObjectFactory> ViewModelFactories = new();
+
     private object CreateInstance(Type type)
     {
-        // Manually resolve dependencies without container tracking
-        var constructors = type.GetConstructors();
-        var constructor = constructors.First();
-        var parameters = constructor.GetParameters()
-            .Select(p => Ioc.Default.GetService(p.ParameterType))
-            .ToArray();
-        return Activator.CreateInstance(type, parameters)!;
+        // Manually resolve dependencies without container tracking, caching the compiled factory per type.
+        var factory = ViewModelFactories.GetOrAdd(type, static t => ActivatorUtilities.CreateFactory(t, Type.EmptyTypes));
+        return factory(Ioc.Default, null);
     }
 
     public ObservableCollection<ListItemTemplate> Items { get; }

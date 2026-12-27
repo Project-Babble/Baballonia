@@ -202,6 +202,21 @@ public class Device : IDisposable {
             throw new NotSupportedException($"Camera negotiated unsupported pixel format {fmt.pix.pixelformat}");
 
         CurrentFormat = fmt;
+
+        if (format.type != 0)
+        {
+            var timePerFrame = format.type == v4l2_frmivaltypes.V4L2_FRMIVAL_TYPE_DISCRETE
+                ? format.discrete
+                : format.stepwise.min;
+            if (timePerFrame.numerator > 0 && timePerFrame.denominator > 0)
+            {
+                Data.v4l2_streamparm parm = default;
+                parm.type = v4l2_buf_type.V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                parm.capture.timeperframe = timePerFrame;
+                // Best-effort: some drivers do not support VIDIOC_S_PARM.
+                NativeMethods.v4l2_ioctl_safe(_fileDescriptor, Ioctl.VIDIOC_S_PARM, ref parm);
+            }
+        }
     }
 
     public List<Data.v4l2_frmsizeenum> EnumerateFrameSizes(v4l2_pix_fmt pixelformat)

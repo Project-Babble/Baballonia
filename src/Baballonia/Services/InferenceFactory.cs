@@ -25,8 +25,16 @@ public class InferenceFactory
         var inference = new DefaultInferenceRunner(_loggerFactory);
 
         inference.Setup(modelPath, useGpu, isEyeModel);
-        if (_logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("Loaded model {filename} with hash {ModelHash}", Path.GetFileName(modelPath), Utils.GenerateMD5(modelPath));
+        if (_logger.IsEnabled(LogLevel.Trace))
+        {
+            _logger.LogTrace("Loaded model {filename} with hash {ModelHash}", Path.GetFileName(modelPath), Utils.GenerateMD5(modelPath));
+        }
+        else if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            var info = new FileInfo(modelPath);
+            _logger.LogDebug("Loaded model {filename} ({Length} bytes, modified {LastWriteTimeUtc:O})",
+                info.Name, info.Length, info.LastWriteTimeUtc);
+        }
 
         return inference;
     }

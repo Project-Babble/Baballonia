@@ -23,14 +23,17 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
     private static partial Regex ParseBatchRegex();
     TrainerProgressReportPacket? ParseBatch(string line)
     {
+        if (!line.Contains("Batch", StringComparison.Ordinal))
+            return null;
+
         var match = ParseBatchRegex().Match(line);
         if (!match.Success)
             return null;
-        logger.LogDebug(line);
+        logger.LogDebug("{TrainerOutput}", line);
 
-        var currentBatch = int.Parse(match.Groups[1].Value);
-        var totalBatches = int.Parse(match.Groups[2].Value);
-        var loss = double.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture);
+        var currentBatch = int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture);
+        var totalBatches = int.Parse(match.Groups[2].ValueSpan, CultureInfo.InvariantCulture);
+        var loss = double.Parse(match.Groups[3].ValueSpan, CultureInfo.InvariantCulture);
 
         return new TrainerProgressReportPacket("Batch", currentBatch, totalBatches, loss);
     }
@@ -38,15 +41,18 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
     private static partial Regex ParseEpochRegex();
     TrainerProgressReportPacket? ParseEpoch(string line)
     {
+        if (!line.Contains("Epoch", StringComparison.Ordinal))
+            return null;
+
         var match = ParseEpochRegex().Match(line);
         if (!match.Success)
             return null;
 
-        logger.LogDebug(line);
+        logger.LogDebug("{TrainerOutput}", line);
 
-        var currentEpoch = int.Parse(match.Groups[1].Value);
-        var totalEpochs = int.Parse(match.Groups[2].Value);
-        var loss = double.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture);
+        var currentEpoch = int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture);
+        var totalEpochs = int.Parse(match.Groups[2].ValueSpan, CultureInfo.InvariantCulture);
+        var loss = double.Parse(match.Groups[3].ValueSpan, CultureInfo.InvariantCulture);
 
         return new TrainerProgressReportPacket("Epoch", currentEpoch, totalEpochs, loss);
     }
@@ -126,6 +132,14 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
             // Only publish a successfully started process. A failed launch must
             // leave the singleton usable for retry and safe to dispose.
             _trainerProcess = Process.Start(startInfo) ?? throw new InvalidOperationException("Trainer did not start.");
+            try
+            {
+                _trainerProcess.PriorityClass = ProcessPriorityClass.BelowNormal;
+            }
+            catch
+            {
+                // Process may have already exited or platform may not allow priority adjustment.
+            }
             _completion = ObserveAsync(_trainerProcess, ct);
         }
     }

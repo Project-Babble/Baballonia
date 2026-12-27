@@ -1,5 +1,4 @@
 using Baballonia.Contracts;
-using Baballonia.Helpers;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OscCore;
@@ -31,7 +30,7 @@ public class OscRecvService : BackgroundService
     private bool _bindWarned;
     private const int BindBackoffMs = 1000;
 
-    public event Action<OscMessage> OnMessageReceived = _ => { };
+    public event Action<OscMessage>? OnMessageReceived;
 
     public OscRecvService(
         ILogger<OscRecvService> logger,
@@ -195,6 +194,10 @@ public class OscRecvService : BackgroundService
 
     private void Dispatch(int received)
     {
+        var handler = OnMessageReceived;
+        if (handler is null)
+            return;
+
         OscPacket packet;
         try
         {
@@ -205,14 +208,19 @@ public class OscRecvService : BackgroundService
             return;     // ignore a malformed datagram; never blackout the receive loop over one bad packet
         }
 
-        if (packet is OscBundle)
+        DispatchPacket(packet, handler);
+    }
+
+    private static void DispatchPacket(OscPacket packet, Action<OscMessage> handler)
+    {
+        if (packet is OscMessage message)
         {
-            foreach (var message in OscHelper.ExtractMessages(packet))
-                OnMessageReceived(message);
+            handler(message);
         }
-        else if (packet is OscMessage message)
+        else if (packet is OscBundle bundle)
         {
-            OnMessageReceived(message);
+            foreach (var inner in bundle)
+                DispatchPacket(inner, handler);
         }
     }
 

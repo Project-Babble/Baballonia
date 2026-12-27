@@ -21,6 +21,8 @@ public sealed class IpCameraCapture : Capture
     private DateTimeOffset? _lastFailure;
     private string? _reason;
     private TimeSpan? _delay;
+    private string? _cachedRawSource;
+    private string _cachedSanitizedSource = "(invalid camera URL)";
 
     public IpCameraCapture(string url, ILogger<IpCameraCapture> logger)
         : this(url, logger, new IpCameraCaptureOptions()) { }
@@ -102,12 +104,18 @@ public sealed class IpCameraCapture : Capture
 
     public override CaptureDiagnostics GetDiagnostics()
     {
-        var source = Uri.TryCreate(Source, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
-            ? new UriBuilder(uri) { UserName = "", Password = "", Query = "", Fragment = "" }.Uri.ToString()
-            : "(invalid camera URL)";
+        var currentSource = Source;
         lock (_diagnostics)
         {
-            return new CaptureDiagnostics(source, _state, IsReady, FramesReceived, LastFrameReceivedUtc,
+            if (!string.Equals(_cachedRawSource, currentSource, StringComparison.Ordinal))
+            {
+                _cachedSanitizedSource = Uri.TryCreate(currentSource, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+                    ? new UriBuilder(uri) { UserName = "", Password = "", Query = "", Fragment = "" }.Uri.ToString()
+                    : "(invalid camera URL)";
+                _cachedRawSource = currentSource;
+            }
+
+            return new CaptureDiagnostics(_cachedSanitizedSource, _state, IsReady, FramesReceived, LastFrameReceivedUtc,
                 _failures, _reconnects, _decodeErrors, _reason, _lastFailure, _delay);
         }
     }
@@ -193,30 +201,58 @@ public sealed class IpCameraCapture : Capture
 
     private async Task ReadFramesAsync(Stream stream, FrameBuffer buffer, CancellationToken stop)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        var lastFrame = Stopwatch.GetTimestamp();
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        var readTimeoutTicks = Math.Max(1L, (long)(_options.ReadTimeout.TotalSeconds * Stopwatch.Frequency));
+        var frameTimeoutTicks = Math.Max(1L, (long)(_options.FrameTimeout.TotalSeconds * Stopwatch.Frequency));
+        var minTimeoutMs = Math.Min(_options.ReadTimeout.TotalMilliseconds, _options.FrameTimeout.TotalMilliseconds);
+        var watchdogPeriodMs = (int)Math.Clamp(minTimeoutMs / 4.0, 15.0, 250.0);
+
+        long deadlineTicks = long.MaxValue;
+        using var watchdog = new Timer(_ =>
+        {
+            var deadline = Volatile.Read(ref deadlineTicks);
+            if (deadline != long.MaxValue && Stopwatch.GetTimestamp() >= deadline)
+            {
+                try
+                {
+                    readCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }, null, watchdogPeriodMs, watchdogPeriodMs);
+
+        var frameDeadlineTicks = Stopwatch.GetTimestamp() + frameTimeoutTicks;
         int count = 0;
         while (!stop.IsCancellationRequested)
         {
             // A camera trickling bytes indefinitely must not evade the complete-frame deadline.
-            var remaining = _options.FrameTimeout - Stopwatch.GetElapsedTime(lastFrame);
-            if (remaining <= TimeSpan.Zero) throw Stall(count);
-            timeout.CancelAfter(remaining < _options.ReadTimeout ? remaining : _options.ReadTimeout);
+            var now = Stopwatch.GetTimestamp();
+            var remainingTicks = frameDeadlineTicks - now;
+            if (remainingTicks <= 0) throw Stall(count);
+
+            var readDeadlineTicks = now + Math.Min(remainingTicks, readTimeoutTicks);
+            Volatile.Write(ref deadlineTicks, readDeadlineTicks);
             int read;
             try
             {
-                read = await stream.ReadAsync(buffer.PrepareRead(count), timeout.Token).ConfigureAwait(false);
+                read = await stream.ReadAsync(buffer.PrepareRead(count), readCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!stop.IsCancellationRequested)
             {
                 throw Stall(count);
             }
-            timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            finally
+            {
+                Volatile.Write(ref deadlineTicks, long.MaxValue);
+            }
+
             if (read == 0) throw new EndOfStreamException("Camera stream ended (EOF).");
 
             var frame = ParseLatest(buffer.Bytes, ref count, read);
             if (frame == null) continue;
-            lastFrame = Stopwatch.GetTimestamp();
+            frameDeadlineTicks = Stopwatch.GetTimestamp() + frameTimeoutTicks;
             if (!IsReady)
             {
                 lock (_diagnostics)
@@ -267,7 +303,7 @@ public sealed class IpCameraCapture : Capture
         {
             try
             {
-                frame = Cv2.ImDecode(latest, ImreadModes.Color);
+                frame = Cv2.ImDecode(latest, PreferGrayscale ? ImreadModes.Grayscale : ImreadModes.Color);
                 if (frame.Empty())
                 {
                     frame.Dispose();

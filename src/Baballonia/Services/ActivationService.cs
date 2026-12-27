@@ -13,9 +13,7 @@ public class ActivationService(
     public void Activate(object activationArgs)
     {
         languageSelectorService.Initialize();
-        languageSelectorService.SetRequestedLanguage();
         themeSelectorService.Initialize();
-        themeSelectorService.SetRequestedTheme();
 
         // Guard against mobile
         if (!Utils.IsSupportedDesktopOS) return;

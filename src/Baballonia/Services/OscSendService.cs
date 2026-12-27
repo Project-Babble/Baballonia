@@ -41,7 +41,7 @@ public abstract class OscSendService : IDisposable
         lock (_socketLock)
         {
             if (Equals(_endpoint, endpoint)) return;
-            _endpoint = endpoint;
+            Volatile.Write(ref _endpoint, endpoint);
             _nextConnectTick = 0;
             CloseSocketLocked();
             TryConnectLocked();
@@ -54,11 +54,23 @@ public abstract class OscSendService : IDisposable
     {
         if (_sendSocket is { } socket)
         {
+            Volatile.Write(ref _sendSocket, null);
             try { socket.Close(); } catch { /* ignored */ }
             socket.Dispose();
-            _sendSocket = null;
         }
         OscTarget.IsConnected = false;
+    }
+
+    // Lock-free fast path for steady-state UDP sends. Only acquires _socketLock when a socket
+    // needs to be lazily (re)created.
+    private Socket? GetSocketFast()
+    {
+        if (Volatile.Read(ref _sendSocket) is { } existing)
+            return existing;
+        if (Volatile.Read(ref _endpoint) is null)
+            return null;
+        lock (_socketLock)
+            return EnsureSocketLocked();
     }
 
     // Connectionless UDP: Connect() only records the destination, so it succeeds whether or not the
@@ -92,13 +104,13 @@ public abstract class OscSendService : IDisposable
             if (OperatingSystem.IsWindows())
                 socket.IOControl(SioUdpConnReset, new byte[4], null);
             socket.Connect(_endpoint);
-            _sendSocket = socket;
+            Volatile.Write(ref _sendSocket, socket);
             OscTarget.IsConnected = true;
         }
         catch (Exception ex)
         {
             socket?.Dispose();
-            _sendSocket = null;
+            Volatile.Write(ref _sendSocket, null);
             OscTarget.IsConnected = false;
             LogThrottled("Failed to connect OSC sender to {Endpoint}: {Message}", _endpoint, ex.Message);
         }
@@ -137,14 +149,68 @@ public abstract class OscSendService : IDisposable
         SendBatch<OscMessage>(messages, static message => message.ToByteArray(), ct);
 
     // Callers own the encoded packets and may reuse their storage once the batch completes.
-    internal Task SendPackets(ArraySegment<byte[]> packets, CancellationToken ct) =>
-        SendBatch(packets, static packet => packet, ct);
+    internal Task SendPackets(ArraySegment<byte[]> packets, CancellationToken ct)
+    {
+        if (packets.Count == 0 || packets.Array is not { } array)
+            return Task.CompletedTask;
+
+        var socket = GetSocketFast();
+        if (socket is null)
+            return Task.CompletedTask;
+
+        var sent = 0;
+        var end = packets.Offset + packets.Count;
+        try
+        {
+            for (var i = packets.Offset; i < end; i++)
+            {
+                if (ct.IsCancellationRequested)
+                    break;
+                socket.Send(array[i], SocketFlags.None);
+                sent++;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down.
+        }
+        catch (Exception ex)
+        {
+            OnSendFailed(socket, ex);
+        }
+
+        if (sent > 0)
+            OnMessagesDispatched(sent);
+        return Task.CompletedTask;
+    }
+
+    internal void SendPacket(ReadOnlySpan<byte> packet, CancellationToken ct)
+    {
+        if (packet.IsEmpty || ct.IsCancellationRequested)
+            return;
+
+        var socket = GetSocketFast();
+        if (socket is null)
+            return;
+
+        try
+        {
+            socket.Send(packet, SocketFlags.None);
+            OnMessagesDispatched(1);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down.
+        }
+        catch (Exception ex)
+        {
+            OnSendFailed(socket, ex);
+        }
+    }
 
     private async Task SendBatch<T>(ArraySegment<T> messages, Func<T, byte[]> encode, CancellationToken ct)
     {
-        Socket? socket;
-        lock (_socketLock)
-            socket = EnsureSocketLocked();
+        var socket = GetSocketFast();
         if (socket is null)
             return;
 
@@ -174,7 +240,8 @@ public abstract class OscSendService : IDisposable
     // logged (rate-limited) and swallowed; only a disposed socket is torn down so the next send rebuilds.
     private void OnSendFailed(Socket socket, Exception ex)
     {
-        if (ex is ObjectDisposedException)
+        if (ex is ObjectDisposedException ||
+            (ex is SocketException && !ReferenceEquals(Volatile.Read(ref _sendSocket), socket)))
         {
             lock (_socketLock)
                 if (ReferenceEquals(_sendSocket, socket))

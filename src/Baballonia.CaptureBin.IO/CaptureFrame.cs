@@ -69,19 +69,7 @@ public sealed class Frame
     {
         if (jpeg.Length == 0) return new Mat();
         using var buf = Mat.FromPixelData(1, jpeg.Length, MatType.CV_8UC1, jpeg);
-        using var bgr = Cv2.ImDecode(buf, ImreadModes.Color);
-        if (bgr.Empty()) return new Mat();
-        var gray = new Mat();
-        try
-        {
-            Cv2.CvtColor(bgr, gray, ColorConversionCodes.BGR2GRAY);
-            return gray;
-        }
-        catch
-        {
-            gray.Dispose();
-            throw;
-        }
+        return Cv2.ImDecode(buf, ImreadModes.Grayscale);
     }
 
     // Frame corruption detection

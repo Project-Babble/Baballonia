@@ -86,10 +86,8 @@ public abstract class PositionalAwareCaptureStep(string name, uint flags, TimeSp
 
     public override void OnHmdPositionalData(HmdPositionalDataPacket positionalData)
     {
-        lock (FrameLock)
-        {
-            if (ShouldCollect) PositionalBinCollector.UpdatePositionalData(positionalData);
-        }
+        if (Volatile.Read(ref ShouldCollect))
+            PositionalBinCollector.UpdatePositionalData(positionalData);
     }
 
     public virtual void OnNewEyeFrame(EyePipelineEvents.NewTransformedFrameEvent frame)
@@ -116,12 +114,12 @@ public abstract class PositionalAwareCaptureStep(string name, uint flags, TimeSp
 
     protected void StartCollecting()
     {
-        lock (FrameLock) ShouldCollect = true;
+        lock (FrameLock) Volatile.Write(ref ShouldCollect, true);
     }
 
     protected void StopCollecting()
     {
-        lock (FrameLock) ShouldCollect = false;
+        lock (FrameLock) Volatile.Write(ref ShouldCollect, false);
     }
 
     protected Task WaitForRoutineFinishAsync(CancellationToken ct) =>
@@ -204,8 +202,8 @@ public class GazeCaptureStep(IEyePipelineEventBus bus, TimeSpan time) : BasePosi
     CaptureFlags.FLAG_VERSION_BIT1 |
     CaptureFlags.FLAG_ROUTINE_BIT1, time)
 {
-    private readonly Stopwatch _posDataTimer = new();
-    private readonly TimeSpan _posDataTimeout = TimeSpan.FromSeconds(0.2);
+    private static readonly long PosDataTimeoutTicks = (long)(0.2 * Stopwatch.Frequency);
+    private long _lastPosDataTicks;
 
     public GazeCaptureStep(IEyePipelineEventBus bus) : this(bus, TimeSpan.FromSeconds(120))
     {
@@ -213,12 +211,10 @@ public class GazeCaptureStep(IEyePipelineEventBus bus, TimeSpan time) : BasePosi
 
     public override void OnHmdPositionalData(HmdPositionalDataPacket positionalData)
     {
-        lock (FrameLock)
-        {
-            if (!ShouldCollect) return;
-            PositionalBinCollector.UpdatePositionalData(positionalData);
-            _posDataTimer.Restart();
-        }
+        if (!Volatile.Read(ref ShouldCollect)) return;
+        PositionalBinCollector.UpdatePositionalData(positionalData);
+        var now = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _lastPosDataTicks, now == 0 ? 1 : now);
     }
 
     public override void OnNewEyeFrame(EyePipelineEvents.NewTransformedFrameEvent frame)
@@ -226,7 +222,8 @@ public class GazeCaptureStep(IEyePipelineEventBus bus, TimeSpan time) : BasePosi
         lock (FrameLock)
         {
             if (!ShouldCollect || frame.HasStaleEye) return;
-            if (!_posDataTimer.IsRunning || _posDataTimer.Elapsed > _posDataTimeout)
+            var lastTicks = Volatile.Read(ref _lastPosDataTicks);
+            if (lastTicks == 0 || Stopwatch.GetTimestamp() - lastTicks > PosDataTimeoutTicks)
             {
                 PositionalBinCollector.OnCameraFrame();
                 return;
@@ -339,12 +336,29 @@ public class CommandDispatchStep(string name) : ICalibrationStep
 
 public class TrainerCalibrationStep(ITrainerService overlayTrainer) : ICalibrationStep
 {
+    private static readonly long MinBatchDispatchIntervalTicks = Stopwatch.Frequency / 20;
+
     public string Name => "trainer";
 
     public async Task ExecuteAsync(OverlayMessageDispatcher dispatcher, CancellationToken ct)
     {
         dispatcher.Dispatch(new RunVariableLenghtRoutinePacket(Name, TimeSpan.FromSeconds(120)));
-        var onProgressHandler = (TrainerProgressReportPacket packet) => { dispatcher.Dispatch(packet); };
+        long lastBatchDispatchTicks = 0;
+        var onProgressHandler = (TrainerProgressReportPacket packet) =>
+        {
+            if (packet.ProgressName == "Batch")
+            {
+                var now = Stopwatch.GetTimestamp();
+                if (packet.CurrentProgress < packet.TargetProgress &&
+                    lastBatchDispatchTicks != 0 &&
+                    now - lastBatchDispatchTicks < MinBatchDispatchIntervalTicks)
+                {
+                    return;
+                }
+                lastBatchDispatchTicks = now;
+            }
+            dispatcher.Dispatch(packet);
+        };
         overlayTrainer.OnProgress += onProgressHandler;
         try
         {
@@ -383,27 +397,26 @@ public class MergeBinsStep(params string[] binNames) : ICalibrationStep
 
     internal static void MergeBins(string result, string[] inputs, CancellationToken ct)
     {
-        EyeCaptureFile.Save(result, ReadInputs());
-
-        IEnumerable<Frame> ReadInputs()
+        EyeCaptureFile.Save(result, output =>
         {
             foreach (var input in inputs)
             {
                 var path = Path.Combine(Utils.ModelDataDirectory, input);
-                var blink = Path.GetFileName(path) == "blink.bin";
-                var hasFrames = false;
-                foreach (var frame in CaptureBin.IO.CaptureBin.ReadCompleteFrames(path))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    // Older quick and blink-only routines marked closed eyes as
-                    // gaze targets. Correct reused samples only in the merged file.
-                    if (blink) frame.Header.RoutineState &= ~CaptureFlags.FLAG_ROUTINE_BIT1;
-                    hasFrames = true;
-                    yield return frame;
-                }
-                if (!hasFrames) throw new InvalidDataException(Assets.Resources.Home_Face_Capture_Camera_Not_Running);
+                var isBlink = Path.GetFileName(path) == "blink.bin";
+                CaptureBin.IO.CaptureBin.HeaderTransform? transform = isBlink
+                    ? static (ref CaptureFrameHeader header) =>
+                    {
+                        // Older quick and blink-only routines marked closed eyes as
+                        // gaze targets. Correct reused samples only in the merged file.
+                        header.RoutineState &= ~CaptureFlags.FLAG_ROUTINE_BIT1;
+                    }
+                    : null;
+
+                var copied = CaptureBin.IO.CaptureBin.CopyCompleteFrames(path, output, transform, ct);
+                if (copied == 0)
+                    throw new InvalidDataException(Assets.Resources.Home_Face_Capture_Camera_Not_Running);
             }
-        }
+        });
     }
 }
 

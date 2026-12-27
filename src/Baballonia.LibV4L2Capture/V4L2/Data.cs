@@ -95,6 +95,25 @@ public class Data {
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    public unsafe struct v4l2_captureparm
+    {
+        public uint capability;
+        public uint capturemode;
+        public v4l2_fract timeperframe;
+        public uint extendedmode;
+        public uint readbuffers;
+        public fixed uint reserved[4];
+    }
+
+    [StructLayout(LayoutKind.Explicit, Pack = 1, Size = 204)]
+    public unsafe struct v4l2_streamparm
+    {
+        [FieldOffset(0)] public v4l2_buf_type type;
+        [FieldOffset(4)] public v4l2_captureparm capture;
+        [FieldOffset(4)] public fixed byte raw_data[200];
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct v4l2_frmival_stepwise
     {
         public v4l2_fract min;

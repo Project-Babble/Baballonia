@@ -5,6 +5,7 @@ using Baballonia.Desktop.Captures;
 using Baballonia.NativeVrcft;
 using Microsoft.Extensions.DependencyInjection;
 using System;
+using System.Runtime;
 using System.Threading;
 using Velopack;
 using TrainerService = Baballonia.Desktop.Calibration.TrainerService;
@@ -53,6 +54,7 @@ sealed class Program
 
         try
         {
+            GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
             var builder = BuildAvaloniaApp();
             return builder.StartWithClassicDesktopLifetime(args);
         }
@@ -65,8 +67,13 @@ sealed class Program
 
     // Avalonia configuration, don't remove; also used by visual designer.
     private static AppBuilder BuildAvaloniaApp()
-        => AppBuilder.Configure<App>()
+    {
+        var builder = AppBuilder.Configure<App>()
             .UsePlatformDetect()
-            .WithInterFont()
-            .LogToTrace();
+            .WithInterFont();
+#if DEBUG
+        builder = builder.LogToTrace();
+#endif
+        return builder;
+    }
 }

@@ -12,8 +12,13 @@ public class VrcFaceTrackingPayload
 {
     public const string Address = "/tracking/face/v1";
     public const int Length = 102;
+    private const int PaddedLength = (Length + 3) & ~3;
+    private const int PayloadOffset = 28;
+
+    private static readonly byte[] PacketTemplate = CreatePacketTemplate();
 
     private readonly float[] _keys = new float[Length];
+    private readonly byte[] _packet = (byte[])PacketTemplate.Clone();
 
     // Baballonia expression name -> VRChat tracking key indices. Mirrors the VRCFaceTracking.Baballonia module mapping.
     private static readonly Dictionary<string, int[]> FaceKeys = new()
@@ -65,6 +70,25 @@ public class VrcFaceTrackingPayload
         { "TongueTwistRight", [96] },
     };
 
+    private static readonly int[][] FaceKeysByIndex = BuildFaceKeysByIndex();
+
+    private static byte[] CreatePacketTemplate()
+    {
+        var packet = new OscMessage(Address, new byte[Length]).ToByteArray();
+        if (packet.Length - PaddedLength != PayloadOffset)
+            throw new InvalidOperationException($"Unexpected OSC blob payload offset: {packet.Length - PaddedLength}");
+        return packet;
+    }
+
+    private static int[][] BuildFaceKeysByIndex()
+    {
+        var result = new int[ParameterSenderService.FaceExpressionMap.Count][];
+        var i = 0;
+        foreach (var name in ParameterSenderService.FaceExpressionMap.Keys)
+            result[i++] = FaceKeys.TryGetValue(name, out var keys) ? keys : [];
+        return result;
+    }
+
     /// <summary>
     /// Sets the eye keys. Gaze is -1 to 1 (positive is right/up), openness is 0 (closed) to 1 (open).
     /// </summary>
@@ -91,6 +115,23 @@ public class VrcFaceTrackingPayload
 
         foreach (var key in keys)
             _keys[key] = value;
+    }
+
+    internal void SetFace(int index, float value)
+    {
+        if ((uint)index >= (uint)FaceKeysByIndex.Length)
+            return;
+
+        foreach (var key in FaceKeysByIndex[index])
+            _keys[key] = value;
+    }
+
+    public ReadOnlySpan<byte> BuildPacket()
+    {
+        var dest = _packet.AsSpan(PayloadOffset, Length);
+        for (var i = 0; i < Length; i++)
+            dest[i] = (byte)(Math.Clamp(_keys[i], 0f, 1f) * 255);
+        return _packet;
     }
 
     public OscMessage ToMessage()

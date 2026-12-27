@@ -8,7 +8,12 @@ public static class OscHelper
     public static List<OscMessage> ExtractMessages(OscPacket packet)
     {
         var messages = new List<OscMessage>();
+        ExtractMessages(packet, messages);
+        return messages;
+    }
 
+    private static void ExtractMessages(OscPacket packet, List<OscMessage> messages)
+    {
         if (packet is OscMessage msg)
         {
             messages.Add(msg);
@@ -16,11 +21,7 @@ public static class OscHelper
         else if (packet is OscBundle bundle)
         {
             foreach (var innerPacket in bundle)
-            {
-                messages.AddRange(ExtractMessages(innerPacket)); // Recursive call
-            }
+                ExtractMessages(innerPacket, messages);
         }
-
-        return messages;
     }
 }

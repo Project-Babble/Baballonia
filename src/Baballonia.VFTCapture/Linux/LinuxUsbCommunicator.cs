@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Baballonia.VFTCapture.Linux;
@@ -81,7 +82,7 @@ public partial class LinuxUsbCommunicator : IDisposable
     private static readonly int _UVC_IOC_CTRL_QUERY = Ioc(_IOC_READ | _IOC_WRITE, 'u', 0x21, IocTypeCheck<UvcXuControlQuery>());
 
     /// <summary>
-    /// The file handle. Should not really be used outside of this clase.
+    /// The file handle. Should not really be used outside of this class.
     /// </summary>
     internal IntPtr Handle { get; private set; } = IntPtr.Zero;
 
@@ -97,6 +98,7 @@ public partial class LinuxUsbCommunicator : IDisposable
     public bool IsValid { get => Handle != IntPtr.Zero; }
 
     private readonly ILogger log;
+    private readonly byte[] _buffer;
 
     /// <summary>
     /// Opens a file and wraps the handle. It must point to a Vive Face Tracker device.
@@ -106,20 +108,29 @@ public partial class LinuxUsbCommunicator : IDisposable
     {
         log = logger;
 
-        log.LogDebug($"VFT: opening '{path}' as '{flags}'");
-        Handle = LinuxNative.Open(path, flags);
-        var err = Marshal.GetLastPInvokeError();
-        if (err != 0)
+        log.LogDebug("VFT: opening {Path} as {Flags}", path, flags);
+        var fd = LinuxNative.Open(path, flags);
+        if (fd.ToInt64() < 0)
             throw new Exception($"Error while opening native file:\n{Marshal.GetLastPInvokeErrorMessage()}");
 
-        log.LogDebug("VFT: validating buffer size");
-        var deviceBufferSz = GetLen();
+        Handle = fd;
+        try
+        {
+            log.LogDebug("VFT: validating buffer size");
+            var deviceBufferSz = GetLen();
 
-        log.LogDebug($"VFT: get buffer size: {deviceBufferSz}");
-        if (deviceBufferSz != 384 && deviceBufferSz != 64)
-            throw new Exception($"Got unexpected device buffer size: {deviceBufferSz}");
+            log.LogDebug("VFT: get buffer size: {BufferSize}", deviceBufferSz);
+            if (deviceBufferSz != 384 && deviceBufferSz != 64)
+                throw new Exception($"Got unexpected device buffer size: {deviceBufferSz}");
 
-        BufferSize = deviceBufferSz;
+            BufferSize = deviceBufferSz;
+            _buffer = new byte[BufferSize];
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -129,17 +140,19 @@ public partial class LinuxUsbCommunicator : IDisposable
     {
         // We must ensure we actually hold a valid pointer.
         if (IsValid)
+        {
             LinuxNative.Close(Handle);
-        // After closing, we must ensure the handle cannot be used anymore!
-        Handle = IntPtr.Zero;
+            // After closing, we must ensure the handle cannot be used anymore!
+            Handle = IntPtr.Zero;
+        }
+        GC.SuppressFinalize(this);
     }
 
     ~LinuxUsbCommunicator() => Dispose();
 
-    private void XuQueryCur(byte unit, byte selector, UvcQuery query, byte[] data)
+    private unsafe void XuQueryCur(byte unit, byte selector, UvcQuery query, Span<byte> data)
     {
-        var dataHandle = GCHandle.Alloc(data, GCHandleType.Pinned);
-        try
+        fixed (byte* ptr = data)
         {
             UvcXuControlQuery c = new()
             {
@@ -147,7 +160,7 @@ public partial class LinuxUsbCommunicator : IDisposable
                 selector = selector,
                 query = query,
                 size = (ushort)data.Length,
-                data = dataHandle.AddrOfPinnedObject()
+                data = (IntPtr)ptr
             };
             var res = LinuxNative.Ioctl(Handle, _UVC_IOC_CTRL_QUERY, ref c);
             if (res != 0)
@@ -160,27 +173,19 @@ public partial class LinuxUsbCommunicator : IDisposable
                     $"  {{r:{res},e:{err}}}: {msg}");
             }
         }
-        finally
-        {
-            dataHandle.Free();
-        }
     }
 
-    private void XuSetCur(byte selector, byte[] data)
+    private void XuSetCur(byte selector, Span<byte> data)
         => XuQueryCur(4, selector, UvcQuery.SET_CUR, data);
 
-    private byte[] XuGetCur(byte selector, int len)
-    {
-        byte[] data = new byte[len];
-        XuQueryCur(4, selector, UvcQuery.GET_CUR, data);
-        return data;
-    }
+    private void XuGetCur(byte selector, Span<byte> data)
+        => XuQueryCur(4, selector, UvcQuery.GET_CUR, data);
 
     private ushort GetLen(byte selector = 2)
     {
-        byte[] data = new byte[2];
+        Span<byte> data = stackalloc byte[2];
         XuQueryCur(4, selector, UvcQuery.GET_LEN, data);
-        return (ushort)(data[1] << 8 | data[0]);
+        return (ushort)((data[1] << 8) | data[0]);
     }
 
     private byte SetCur(byte[] data, int timeout = 1000)
@@ -193,27 +198,30 @@ public partial class LinuxUsbCommunicator : IDisposable
         if (timeout <= 0)
             return 0;
 
-        CancellationTokenSource cts = new(timeout);
-        while (!cts.Token.IsCancellationRequested)
+        Span<byte> expectedPrefix = stackalloc byte[16];
+        data.AsSpan(0, 16).CopyTo(expectedPrefix);
+
+        var deadline = Stopwatch.GetTimestamp() + (long)(timeout * (Stopwatch.Frequency / 1000.0));
+        while (Stopwatch.GetTimestamp() < deadline)
         {
-            byte[] result = XuGetCur(2, BufferSize);
-            switch (result[0])
+            XuGetCur(2, _buffer);
+            switch (_buffer[0])
             {
                 case 0x55: // Not ready.
                     // Can do a lil' eep.
                     Thread.Sleep(1);
                     break;
                 case 0x56:
-                    if (Enumerable.SequenceEqual(data[0..16], result[1..17]))
+                    if (_buffer.AsSpan(1, 16).SequenceEqual(expectedPrefix))
                     {
-                        return result[17];
+                        return _buffer[17];
                     }
-                    throw new Exception($"Invalid response sequence: {result[1..17]} expected: {data[0..16]}");
+                    throw new Exception($"Invalid response sequence: {Convert.ToHexString(_buffer.AsSpan(1, 16))} expected: {Convert.ToHexString(expectedPrefix)}");
                 default:
-                    throw new Exception($"Unexpected response from XU command: {result[0]}");
+                    throw new Exception($"Unexpected response from XU command: {_buffer[0]}");
             }
         }
-        throw new TimeoutException("Got no rersponse from device.");
+        throw new TimeoutException("Got no response from device.");
     }
 
     /// <summary>
@@ -221,32 +229,32 @@ public partial class LinuxUsbCommunicator : IDisposable
     /// </summary>
     private byte RegisterTask(XuTask task, XuReg reg, byte addr, byte value = 0x00)
     {
-        byte[] data = new byte[BufferSize];
+        Array.Clear(_buffer);
 
         // Because we only need to set bytes, we can hardcode
         // most of the values here.
-        data[00] = (byte)task;
-        data[01] = (byte)reg;
-        data[02] = 0x60;
-        data[03] = 0x01; // 1 byte sized address.
-        data[04] = 0x01; // 1 byte sized value.
+        _buffer[00] = (byte)task;
+        _buffer[01] = (byte)reg;
+        _buffer[02] = 0x60;
+        _buffer[03] = 0x01; // 1 byte sized address.
+        _buffer[04] = 0x01; // 1 byte sized value.
         // Address.
-        data[05] = 0x00;
-        data[06] = 0x00;
-        data[07] = 0x00;
-        data[08] = addr;
+        _buffer[05] = 0x00;
+        _buffer[06] = 0x00;
+        _buffer[07] = 0x00;
+        _buffer[08] = addr;
         // Page address.
-        data[09] = 0x90;
-        data[10] = 0x01;
-        data[11] = 0x00;
-        data[12] = 0x01;
+        _buffer[09] = 0x90;
+        _buffer[10] = 0x01;
+        _buffer[11] = 0x00;
+        _buffer[12] = 0x01;
         // Value.
-        data[13] = 0x00;
-        data[14] = 0x00;
-        data[15] = 0x00;
-        data[16] = value;
+        _buffer[13] = 0x00;
+        _buffer[14] = 0x00;
+        _buffer[15] = 0x00;
+        _buffer[16] = value;
 
-        return SetCur(data);
+        return SetCur(_buffer);
     }
 
     private void SetRegister(XuReg reg, byte addr, byte value)
@@ -263,29 +271,29 @@ public partial class LinuxUsbCommunicator : IDisposable
 
     private void SetEnableStream(bool enable)
     {
-        log.LogDebug($"VFT: set stream: {(enable ? "on" : "off")}");
-        byte[] data = new byte[BufferSize];
-        data[0] = (byte)XuTask.SET;
-        data[1] = 0x14; // Magic numbers, this does not have
-        data[2] = 0x00; // the same pattern as RegisterTask!
-        data[3] = (byte)(enable ? 0x01 : 0x00);
-        SetCur(data);
+        log.LogDebug("VFT: set stream: {State}", enable ? "on" : "off");
+        Array.Clear(_buffer);
+        _buffer[0] = (byte)XuTask.SET;
+        _buffer[1] = 0x14; // Magic numbers, this does not have
+        _buffer[2] = 0x00; // the same pattern as RegisterTask!
+        _buffer[3] = (byte)(enable ? 0x01 : 0x00);
+        SetCur(_buffer);
     }
 
     private void SendMagicPacket()
     {
         // I have no clue why we need to send this magic packet.
         log.LogDebug("VFT: sending magic packet");
-        byte[] data = new byte[BufferSize];
-        data[0] = 0x51; // Magic numbers, this does not have
-        data[1] = 0x52; // the same pattern as RegisterTask!
+        Array.Clear(_buffer);
+        _buffer[0] = 0x51; // Magic numbers, this does not have
+        _buffer[1] = 0x52; // the same pattern as RegisterTask!
         if (BufferSize >= 256)
         {
             // Need to set magic numbers on large buffers.
-            data[254] = 0x53;
-            data[255] = 0x54;
+            _buffer[254] = 0x53;
+            _buffer[255] = 0x54;
         }
-        SetCur(data);
+        SetCur(_buffer);
     }
 
     /// <summary>
@@ -300,7 +308,7 @@ public partial class LinuxUsbCommunicator : IDisposable
 
         // Set infra-red LED state.
         byte irLedState = (byte)(enabled ? 0xff : 0x00);
-        log.LogDebug($"VFT: set camera: {(enabled ? "on" : "off")}");
+        log.LogDebug("VFT: set camera: {State}", enabled ? "on" : "off");
         SendMagicPacket();
         SetRegisterSensor(0x00, 0x40);
         SetRegisterSensor(0x08, 0x01);

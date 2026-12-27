@@ -20,6 +20,25 @@
 	  <DefineConstants>WINDOWS</DefineConstants>
 	</PropertyGroup>
 
+    <PropertyGroup>
+        <PlatformTarget Condition="'$(RuntimeIdentifier)' == 'win-x64'">x64</PlatformTarget>
+        <PlatformTarget Condition="'$(RuntimeIdentifier)' == 'win-arm64'">ARM64</PlatformTarget>
+        <Microsoft_AI_DirectML_SkipDebugLayerCopy Condition="'$(Configuration)' == 'Release'">true</Microsoft_AI_DirectML_SkipDebugLayerCopy>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows')) And ('$(PlatformTarget)' == '' Or '$(PlatformTarget)' == 'AnyCPU')">
+        <_DirectMLFallbackBinDir Condition="$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().Contains('Arm'))">$(Microsoft_AI_DirectML_Bin_Dir_Windows_Arm64)</_DirectMLFallbackBinDir>
+        <_DirectMLFallbackBinDir Condition="'$(_DirectMLFallbackBinDir)' == ''">$(Microsoft_AI_DirectML_Bin_Dir_Windows_x64)</_DirectMLFallbackBinDir>
+    </PropertyGroup>
+
+    <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows')) And ('$(PlatformTarget)' == '' Or '$(PlatformTarget)' == 'AnyCPU') And '$(_DirectMLFallbackBinDir)' != ''">
+        <Content Include="$(_DirectMLFallbackBinDir)\DirectML.dll" Condition="Exists('$(_DirectMLFallbackBinDir)\DirectML.dll')">
+            <Link>DirectML.dll</Link>
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+            <Visible>false</Visible>
+        </Content>
+    </ItemGroup>
+
     <ItemGroup>
         <InternalsVisibleTo Include="Baballonia.Tests" />
         <PackageReference Include="Avalonia.Desktop" Version="11.3.12" />
@@ -40,7 +59,7 @@
 
         <!-- macOS-specific -->
         <PackageReference Include="OpenCvSharp4.runtime.osx.10.15-universal" Version="4.7.0.20230224" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
-	    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.0" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
+	    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.24.3" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
         <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="3.119.2" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
 
         <!-- Linux-specific -->
@@ -49,7 +68,7 @@
 
         <PackageReference Include="Project-Babble.OpenCvSharp4.mini.runtime.ubuntu.22.04-arm64" Version="4.11.0.1" Condition="$([MSBuild]::IsOSPlatform('Linux')) And
              $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().Contains('Arm'))" />
-	    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.0" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+	    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.24.3" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
         <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="3.119.0" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
         <PackageReference Include="Xaml.Behaviors.Interactions.Draggable" Version="11.3.9.5" />
         <ProjectReference Include="..\Baballonia.LibV4L2Capture\Baballonia.LibV4L2Capture.csproj" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
@@ -63,12 +82,6 @@
         <ProjectReference Include="..\Baballonia.VFTCapture\Baballonia.VFTCapture.csproj" />
         <ProjectReference Include="..\Baballonia\Baballonia.csproj" />
         <ProjectReference Include="..\Baballonia.NativeVrcft\Baballonia.NativeVrcft.csproj" />
-    </ItemGroup>
-
-    <ItemGroup>
-      <Reference Include="OpenCvSharp">
-        <HintPath>..\..\..\opencvsharp\src\OpenCvSharp\bin\Debug\net6.0\OpenCvSharp.dll</HintPath>
-      </Reference>
     </ItemGroup>
 
     <ItemGroup>
@@ -169,13 +182,11 @@
     </Target>
 
     <!-- SkiaSharp is currently broken on ARM for some reason -->
-    <Target Name="PatchSkiaSharp" Condition="$([MSBuild]::IsOSPlatform('Linux')) And $(RuntimeIdentifier.Contains('arm')) And Exists('$(OutputPath)runtimes\linux-arm64\native\libSkiaSharp.so')" AfterTargets="AfterBuild;AfterPublish">
-        <Exec Command="patchelf --add-needed libuuid.so.1 '$(OutputPath)runtimes\linux-arm64\native\libSkiaSharp.so'" />
-        <Exec Command="patchelf --add-needed libfreetype.so.6 '$(OutputPath)runtimes\linux-arm64\native\libSkiaSharp.so'" />
-    </Target>
-    <Target Name="PatchSkiaSharp" Condition="$([MSBuild]::IsOSPlatform('Linux')) And $(RuntimeIdentifier.Contains('arm')) And Exists('$(OutputPath)libSkiaSharp.so')" AfterTargets="AfterBuild;AfterPublish">
-        <Exec Command="patchelf --add-needed libuuid.so.1 '$(OutputPath)libSkiaSharp.so'" />
-        <Exec Command="patchelf --add-needed libfreetype.so.6 '$(OutputPath)libSkiaSharp.so'" />
+    <Target Name="PatchSkiaSharp" Condition="$([MSBuild]::IsOSPlatform('Linux')) And '$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.Contains('arm'))" AfterTargets="AfterBuild;AfterPublish">
+        <Exec Condition="Exists('$(OutputPath)runtimes\linux-arm64\native\libSkiaSharp.so')" Command="patchelf --add-needed libuuid.so.1 '$(OutputPath)runtimes\linux-arm64\native\libSkiaSharp.so'" />
+        <Exec Condition="Exists('$(OutputPath)runtimes\linux-arm64\native\libSkiaSharp.so')" Command="patchelf --add-needed libfreetype.so.6 '$(OutputPath)runtimes\linux-arm64\native\libSkiaSharp.so'" />
+        <Exec Condition="Exists('$(OutputPath)libSkiaSharp.so')" Command="patchelf --add-needed libuuid.so.1 '$(OutputPath)libSkiaSharp.so'" />
+        <Exec Condition="Exists('$(OutputPath)libSkiaSharp.so')" Command="patchelf --add-needed libfreetype.so.6 '$(OutputPath)libSkiaSharp.so'" />
     </Target>
 
 </Project>

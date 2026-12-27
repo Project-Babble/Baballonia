@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -33,6 +34,9 @@ public sealed class BabbleLink
 {
     private const string Proto = "bfr-link";
     internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(3);
+    private static readonly long TimeoutMs = (long)Timeout.TotalMilliseconds;
+
+    public delegate void OscPacketHandler(ReadOnlySpan<byte> packet);
 
     private readonly ILogger _logger;
     private readonly int _port;
@@ -46,10 +50,12 @@ public sealed class BabbleLink
     private string? _sid;               // the current session's headset, null while listening
     private string _headsetName = "";
     private readonly Dictionary<IPAddress, string> _peers = new();   // source address -> path kind
+    private readonly HashSet<uint> _peerIpv4 = new();                // IPv4 keys mirroring _peers for zero-alloc data checks
     private string _activePath = "";
-    private DateTime _lastSeen;
+    private long _lastSeenTicks;
     private long _rx;                   // data datagrams received from linked headsets (only ever grows)
     private bool _dataSeen;             // in this session, for the log
+    private volatile BabbleOsc? _oscTarget;
 
     /// <summary>Raised on the link thread when a session ends, so the headset's values can be reset.</summary>
     public event Action? SessionEnded;
@@ -61,13 +67,28 @@ public sealed class BabbleLink
     /// <summary>Gives what this module claims now, and whether a module reinitialization is underway to change that.</summary>
     public Func<(bool Eye, bool Face, bool Restart)>? Mode { get; set; }
 
+    /// <summary>Optional direct OSC target applied once per packet/bundle via <see cref="BabbleOsc.ApplyPacket"/>.</summary>
+    public BabbleOsc? OscTarget
+    {
+        get => _oscTarget;
+        set => _oscTarget = value;
+    }
+
+    /// <summary>Raised on the link thread once per raw OSC data datagram from the linked headset.</summary>
+    public event OscPacketHandler? PacketReceived;
+
     /// <summary>Raised on the link thread for each value the linked headset sends (OSC address, value).</summary>
     public event Action<string, float>? ValueReceived;
 
-    public BabbleLink(ILogger logger, int port)
+    public BabbleLink(ILogger logger, int port) : this(logger, port, null)
+    {
+    }
+
+    public BabbleLink(ILogger logger, int port, BabbleOsc? osc)
     {
         _logger = logger;
         _port = port;
+        _oscTarget = osc;
         _socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         _socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
         _socket.EnableBroadcast = true;
@@ -104,7 +125,7 @@ public sealed class BabbleLink
     private void Loop()
     {
         var buffer = new byte[2048];
-        EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+        var remote = new SocketAddress(AddressFamily.InterNetwork);
         while (_running)
         {
             try
@@ -112,7 +133,7 @@ public sealed class BabbleLink
                 int length;
                 try
                 {
-                    length = _socket.ReceiveFrom(buffer, ref remote);
+                    length = _socket.ReceiveFrom(buffer.AsSpan(), SocketFlags.None, remote);
                 }
                 catch (SocketException e) when (e.SocketErrorCode == SocketError.TimedOut)
                 {
@@ -120,10 +141,14 @@ public sealed class BabbleLink
                     continue;
                 }
                 if (length > 0 && buffer[0] == (byte)'{')
-                    Handle(buffer.AsSpan(0, length), (IPEndPoint)remote);
-                else
-                    HandleData(buffer.AsSpan(0, length), (IPEndPoint)remote);
-                CheckTimeout();
+                {
+                    Handle(buffer.AsSpan(0, length), ToIPEndPoint(remote));
+                    CheckTimeout();
+                }
+                else if (!HandleData(buffer.AsSpan(0, length), remote))
+                {
+                    CheckTimeout();
+                }
             }
             catch (Exception e) when (_running)
             {
@@ -174,23 +199,33 @@ public sealed class BabbleLink
     }
 
     /// <summary>OSC from the linked headset; anything else (another headset, a stray sender) is ignored.</summary>
-    private void HandleData(ReadOnlySpan<byte> data, IPEndPoint from)
+    private bool HandleData(ReadOnlySpan<byte> data, SocketAddress remote)
     {
+        if (remote.Size < 8)
+            return false;
+        var ipKey = ReadIpv4Key(remote);
         string name;
         lock (_lock)
         {
-            if (_sid == null || !_peers.ContainsKey(from.Address))
-                return;
-            _lastSeen = DateTime.UtcNow;
+            if (_sid == null || !_peerIpv4.Contains(ipKey))
+                return false;
+            _lastSeenTicks = Environment.TickCount64;
             _rx++;
             name = _dataSeen ? "" : _headsetName;
             _dataSeen = true;
         }
         if (name.Length > 0)
-            _logger.LogInformation($"BFR Link: receiving tracking data from \"{name}\" ({from.Address})");
+            _logger.LogInformation($"BFR Link: receiving tracking data from \"{name}\" ({ToIPEndPoint(remote).Address})");
+        var osc = _oscTarget;
+        if (osc != null)
+            osc.ApplyPacket(data, fromLink: true);
+        var packetHandler = PacketReceived;
+        if (packetHandler != null)
+            packetHandler(data);
         var handler = ValueReceived;
         if (handler != null)
             _reader.ForEachFloat(data, handler);
+        return true;
     }
 
     private void OnBeacon(string sid, string name, string version, IPEndPoint from)
@@ -206,15 +241,17 @@ public sealed class BabbleLink
                 _sid = sid;
                 _headsetName = name;
                 _peers.Clear();
+                _peerIpv4.Clear();
                 _activePath = "";
-                _lastSeen = DateTime.UtcNow;
+                _lastSeenTicks = Environment.TickCount64;
                 _logger.LogInformation($"BFR Link: found headset \"{name}\" ({version}) at {from.Address}");
             }
             busy = sid != _sid;
             if (!busy)
             {
                 _peers.TryAdd(from.Address, "");
-                _lastSeen = DateTime.UtcNow;
+                _peerIpv4.Add(ReadIpv4Key(from.Address));
+                _lastSeenTicks = Environment.TickCount64;
             }
         }
         var offer = Message("offer");
@@ -232,7 +269,8 @@ public sealed class BabbleLink
             if (sid != _sid)
                 return;   // not our headset (or an old session): no pong, so it looks elsewhere
             _peers[from.Address] = path;
-            _lastSeen = DateTime.UtcNow;
+            _peerIpv4.Add(ReadIpv4Key(from.Address));
+            _lastSeenTicks = Environment.TickCount64;
             if (active && path != _activePath)
             {
                 _logger.LogInformation(_activePath.Length == 0
@@ -277,7 +315,7 @@ public sealed class BabbleLink
     {
         lock (_lock)
         {
-            if (_sid != null && DateTime.UtcNow - _lastSeen > Timeout)
+            if (_sid != null && Environment.TickCount64 - _lastSeenTicks > TimeoutMs)
                 EndSession("the headset stopped answering");
         }
     }
@@ -288,6 +326,7 @@ public sealed class BabbleLink
         _logger.LogInformation($"BFR Link: disconnected from \"{_headsetName}\": {why}");
         _sid = null;
         _peers.Clear();
+        _peerIpv4.Clear();
         _activePath = "";
         _dataSeen = false;
         try
@@ -358,6 +397,24 @@ public sealed class BabbleLink
 
     private static bool? Flag(JsonObject m, string key) =>
         m[key] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
+
+    private static IPEndPoint ToIPEndPoint(SocketAddress remote)
+    {
+        var span = remote.Buffer.Span;
+        var port = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(2, 2));
+        return new IPEndPoint(new IPAddress(span.Slice(4, 4)), port);
+    }
+
+    private static uint ReadIpv4Key(SocketAddress remote) =>
+        BinaryPrimitives.ReadUInt32BigEndian(remote.Buffer.Span.Slice(4, 4));
+
+    private static uint ReadIpv4Key(IPAddress address)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        return address.TryWriteBytes(bytes, out var written) && written == 4
+            ? BinaryPrimitives.ReadUInt32BigEndian(bytes)
+            : 0;
+    }
 
     /// <summary>
     /// On Windows, an ICMP "port unreachable" for an earlier send makes the next receive on a UDP socket throw

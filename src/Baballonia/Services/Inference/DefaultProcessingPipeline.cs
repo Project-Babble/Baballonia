@@ -1,6 +1,7 @@
 ﻿using Baballonia.Contracts;
 using Baballonia.Services.Inference.Enums;
 using Baballonia.Services.Inference.Filters;
+using OpenCvSharp;
 using System;
 using System.Threading;
 
@@ -13,10 +14,26 @@ public interface IProcessingPipeline
 
 public class DefaultProcessingPipeline : IProcessingPipeline, IDisposable
 {
+    static DefaultProcessingPipeline()
+    {
+        try
+        {
+            // Keep OpenCV single-threaded so small eye/face frames never spin-contend on ConCRT/TBB/GCD pools.
+            Cv2.SetNumThreads(1);
+        }
+        catch
+        {
+            // Resilient if native OpenCV is unavailable or rejects threading configuration.
+        }
+    }
+
     // Workers and pipeline managers synchronize inference, reconfiguration and teardown here.
     internal object SyncRoot { get; } = new();
     internal AutoResetEvent SourceChanged { get; } = new(false);
     internal bool IsDisposed { get; private set; }
+
+    private int _sourceVersion;
+    internal int SourceVersion => Volatile.Read(ref _sourceVersion);
 
     private IVideoSource? _videoSource;
     public IVideoSource? VideoSource
@@ -25,6 +42,7 @@ public class DefaultProcessingPipeline : IProcessingPipeline, IDisposable
         set
         {
             _videoSource = value;
+            Interlocked.Increment(ref _sourceVersion);
             // A dual source can keep its identity when either camera changes.
             SourceChanged.Set();
         }

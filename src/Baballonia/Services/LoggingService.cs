@@ -55,7 +55,12 @@ public class OutputPageLogger : ILogger
 internal sealed class OutputLogQueue(Action<Action> post)
 {
     private const int BatchSize = 128;
+    private const int MaxPending = 4096;
+    private const int MaxLogs = 5000;
+    private const int TrimChunk = 512;
+
     private readonly Queue<(string Line, bool Visible)> _pending = new();
+    private readonly (string Line, bool Visible)[] _batch = new (string Line, bool Visible)[BatchSize];
     private bool _scheduled;
 
     public OutputLogQueue(Dispatcher dispatcher)
@@ -67,6 +72,8 @@ internal sealed class OutputLogQueue(Action<Action> post)
     {
         lock (_pending)
         {
+            if (_pending.Count >= MaxPending)
+                _pending.Dequeue();
             _pending.Enqueue((line, visible));
             if (_scheduled) return;
             _scheduled = true;
@@ -78,17 +85,26 @@ internal sealed class OutputLogQueue(Action<Action> post)
     {
         try
         {
-            for (var i = 0; i < BatchSize; i++)
+            var count = 0;
+            lock (_pending)
             {
-                (string Line, bool Visible) entry;
-                lock (_pending)
-                {
-                    if (!_pending.TryDequeue(out entry)) break;
-                }
-                OutputPageLogger.AllLogs.Add(entry.Line);
-                if (entry.Visible)
-                    OutputPageLogger.FilteredLogs.Add(entry.Line);
+                while (count < BatchSize && _pending.TryDequeue(out var entry))
+                    _batch[count++] = entry;
             }
+
+            var all = OutputPageLogger.AllLogs;
+            var filtered = OutputPageLogger.FilteredLogs;
+            for (var i = 0; i < count; i++)
+            {
+                var entry = _batch[i];
+                _batch[i] = default;
+                all.Add(entry.Line);
+                if (entry.Visible)
+                    filtered.Add(entry.Line);
+            }
+
+            TrimOldest(all);
+            TrimOldest(filtered);
         }
         finally
         {
@@ -97,5 +113,15 @@ internal sealed class OutputLogQueue(Action<Action> post)
                 more = _scheduled = _pending.Count != 0;
             if (more) post(Drain);
         }
+    }
+
+    private static void TrimOldest(ObservableCollection<string> logs)
+    {
+        if (logs.Count <= MaxLogs)
+            return;
+
+        var toRemove = Math.Min(TrimChunk, logs.Count - (MaxLogs - TrimChunk));
+        for (var i = 0; i < toRemove; i++)
+            logs.RemoveAt(0);
     }
 }

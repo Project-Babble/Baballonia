@@ -20,6 +20,7 @@ using VRCFaceTracking.Core.Params.Expressions;
 using VRCFaceTracking.Core.Services;
 using IBabbleDispatcherService = Baballonia.Contracts.IDispatcherService;
 using IBabbleSettingsService = Baballonia.Contracts.ILocalSettingsService;
+using IIndexedNativeVrcftService = Baballonia.Services.IIndexedNativeVrcftService;
 using INativeVrcftService = Baballonia.Contracts.INativeVrcftService;
 
 namespace Baballonia.NativeVrcft;
@@ -34,7 +35,7 @@ public sealed partial class NativeVrcftService(
     ILoggerFactory loggerFactory,
     IBabbleSettingsService settingsService,
     IBabbleDispatcherService dispatcherService)
-    : ObservableObject, INativeVrcftService
+    : ObservableObject, INativeVrcftService, IIndexedNativeVrcftService
 {
     // VRCFT keeps its mDNS sockets in static fields, so a second instance would throw. Share one across restarts.
     private static MulticastDnsService? _multicastDnsService;
@@ -89,14 +90,28 @@ public sealed partial class NativeVrcftService(
         { "TongueTwistRight", [UnifiedExpressions.TongueTwistRight] },
     }.ToFrozenDictionary(StringComparer.Ordinal);
 
+    private static readonly UnifiedExpressions[][] FaceShapesByIndex = BuildFaceShapesByIndex();
+
+    private static UnifiedExpressions[][] BuildFaceShapesByIndex()
+    {
+        var map = Baballonia.Services.ParameterSenderService.FaceExpressionMap;
+        var result = new UnifiedExpressions[map.Count][];
+        var i = 0;
+        foreach (var name in map.Keys)
+            result[i++] = FaceShapes.TryGetValue(name, out var shapes) ? shapes : [];
+        return result;
+    }
+
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
     private ServiceProvider? _provider;
+    private OscSendService? _oscSendService;
     private OscRecvService? _recvService;
     private BinaryFaceDataSender? _binaryFaceDataSender;
     private OscQueryService? _oscQueryService;
     private ParameterSenderService? _parameterSender;
     private Timer? _externalVrcftTimer;
+    private int _dirtyDomains;
 
     [ObservableProperty] private bool _isRunning;
     [ObservableProperty] private string? _status;
@@ -135,6 +150,7 @@ public sealed partial class NativeVrcftService(
             _provider.GetRequiredService<UnifiedTrackingMutator>();
 
             // The sender must exist before the OSC target is loaded, as it binds its socket on the target's change event
+            _oscSendService = _provider.GetRequiredService<OscSendService>();
             _parameterSender = _provider.GetRequiredService<ParameterSenderService>();
             ParameterSenderService.Clear();
 
@@ -152,7 +168,7 @@ public sealed partial class NativeVrcftService(
             // immediately, handing only the avatar ID string to async avatar loading.
             _recvService.OnMessageReceived = DisposeAfterDispatch(_recvService.OnMessageReceived);
 
-            _externalVrcftTimer = new Timer(_ => CheckForExternalVrcft(), null, TimeSpan.Zero, TimeSpan.FromSeconds(5));
+            _externalVrcftTimer = new Timer(_ => CheckForExternalVrcft(), null, TimeSpan.Zero, TimeSpan.FromSeconds(20));
 
             OnUiThread(() =>
             {
@@ -191,20 +207,53 @@ public sealed partial class NativeVrcftService(
         }
     }
 
+    void IIndexedNativeVrcftService.SetEyeExpression(int index, float value)
+    {
+        var data = UnifiedTracking.Data;
+        switch (index)
+        {
+            case 0: data.Eye.Left.Gaze.x = value; break;
+            case 1: data.Eye.Left.Gaze.y = value; break;
+            case 2: data.Eye.Left.Openness = value; break;
+            case 3: data.Eye.Right.Gaze.x = value; break;
+            case 4: data.Eye.Right.Gaze.y = value; break;
+            case 5: data.Eye.Right.Openness = value; break;
+            default: return;
+        }
+
+        Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye);
+    }
+
+    void IIndexedNativeVrcftService.SetFaceExpression(int index, float value)
+    {
+        if ((uint)index >= (uint)FaceShapesByIndex.Length)
+            return;
+
+        var targets = FaceShapesByIndex[index];
+        if (targets.Length == 0)
+            return;
+
+        var shapes = UnifiedTracking.Data.Shapes;
+        foreach (var shape in targets)
+            shapes[(int)shape].Weight = value;
+
+        Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Face);
+    }
+
     public void SetExpression(string name, float value)
     {
         var data = UnifiedTracking.Data;
         switch (name)
         {
-            case "LeftEyeX": data.Eye.Left.Gaze.x = value; return;
-            case "LeftEyeY": data.Eye.Left.Gaze.y = value; return;
-            case "LeftEyeLid": data.Eye.Left.Openness = value; return;
-            case "RightEyeX": data.Eye.Right.Gaze.x = value; return;
-            case "RightEyeY": data.Eye.Right.Gaze.y = value; return;
-            case "RightEyeLid": data.Eye.Right.Openness = value; return;
+            case "LeftEyeX": data.Eye.Left.Gaze.x = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
+            case "LeftEyeY": data.Eye.Left.Gaze.y = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
+            case "LeftEyeLid": data.Eye.Left.Openness = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
+            case "RightEyeX": data.Eye.Right.Gaze.x = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
+            case "RightEyeY": data.Eye.Right.Gaze.y = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
+            case "RightEyeLid": data.Eye.Right.Openness = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
         }
 
-        if (!FaceShapes.TryGetValue(name, out var shapes))
+        if (!FaceShapes.TryGetValue(name, out var shapes) || shapes.Length == 0)
         {
             return;
         }
@@ -213,6 +262,8 @@ public sealed partial class NativeVrcftService(
         {
             data.Shapes[(int)shape].Weight = value;
         }
+
+        Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Face);
     }
 
     public Task FlushAsync(CancellationToken ct)
@@ -223,8 +274,14 @@ public sealed partial class NativeVrcftService(
             return Task.CompletedTask;
         }
 
-        // Runs every relevant avatar parameter against the latest data, which enqueues the changed ones
-        UnifiedTracking.UpdateDataSync();
+        var domains = (TrackingDomain)Interlocked.Exchange(ref _dirtyDomains, (int)TrackingDomain.None);
+        if (domains == TrackingDomain.None)
+        {
+            return Task.CompletedTask;
+        }
+
+        // Runs only the relevant avatar parameters for dirty domains, which enqueues the changed ones
+        UnifiedTracking.UpdateDataSync(domains);
         return sender.FlushAsync(ct);
     }
 
@@ -263,6 +320,7 @@ public sealed partial class NativeVrcftService(
         _externalVrcftTimer?.Dispose();
         _externalVrcftTimer = null;
         _parameterSender = null;
+        Interlocked.Exchange(ref _dirtyDomains, (int)TrackingDomain.None);
 
         if (_oscQueryService != null)
         {
@@ -290,6 +348,9 @@ public sealed partial class NativeVrcftService(
             _recvService.UpdateTarget(new IPEndPoint(IPAddress.Loopback, 0));
             _recvService = null;
         }
+
+        (_oscSendService as IDisposable)?.Dispose();
+        _oscSendService = null;
 
         // VRCFT keeps both avatar relevance and the last frame in statics. After a mode switch,
         // one camera may be off, so its last gaze or expression must not survive the restart.

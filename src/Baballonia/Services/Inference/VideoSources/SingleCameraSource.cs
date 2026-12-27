@@ -28,6 +28,10 @@ public class SingleCameraSource : IVideoSource
         CameraSize = new Size(0, 0);
     }
 
+    internal bool HasPendingFrame => _capture.HasPendingFrame;
+
+    internal void ReleaseFrame(Mat frame) => _capture.RecycleRawMat(frame);
+
     public WaitHandle[] GetFrameWaitHandles() =>
         Volatile.Read(ref _disposed) == 0 && !_capture.IsDisposed ? _frameHandles : [];
 
@@ -44,6 +48,8 @@ public class SingleCameraSource : IVideoSource
     /// <returns>captured image</returns>
     public Mat? GetFrame(ColorType? color = null)
     {
+        _capture.SetPreferGrayscale(color == ColorType.Gray8);
+
         // Drain the slot even if capture became unavailable after publishing its last frame.
         var rawMat = _capture.AcquireRawMat();
         if (rawMat == null)
@@ -62,7 +68,7 @@ public class SingleCameraSource : IVideoSource
         if (color == (grayscale ? ColorType.Gray8 : ColorType.Bgr24))
             return rawMat;
 
-        using (rawMat)
+        try
         {
             return rawMat.CvtColor(
                 grayscale
@@ -78,6 +84,10 @@ public class SingleCameraSource : IVideoSource
                         ColorType.Rgb24 => ColorConversionCodes.BGR2RGB,
                         ColorType.Rgba32 => ColorConversionCodes.BGR2RGBA,
                     });
+        }
+        finally
+        {
+            _capture.RecycleRawMat(rawMat);
         }
     }
 

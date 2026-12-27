@@ -28,12 +28,6 @@
   </ItemGroup>
 
     <ItemGroup>
-        <Reference Include="OpenCvSharp">
-            <HintPath>..\..\..\opencvsharp\src\OpenCvSharp\bin\Debug\net6.0\OpenCvSharp.dll</HintPath>
-        </Reference>
-    </ItemGroup>
-
-    <ItemGroup>
         <None Update="Firmware\Windows\espflash.exe">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </None>
@@ -59,13 +53,12 @@
         </EmbeddedResource>
     </ItemGroup>
 
-    <ItemGroup>
-        <None Update="..\Baballonia.Desktop\Calibration\Windows\onnxruntime.dll">
-            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-        </None>
-        <None Update="..\Baballonia.Desktop\Calibration\Windows\onnxruntime_providers_shared.dll">
-            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-        </None>
-    </ItemGroup>
+    <Target Name="CopyDirectMLToTestOutput" AfterTargets="Build" Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+        <PropertyGroup>
+            <_DesktopDirectML Condition="'$(RuntimeIdentifier)' != '' And Exists('..\Baballonia.Desktop\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\DirectML.dll')">..\Baballonia.Desktop\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\DirectML.dll</_DesktopDirectML>
+            <_DesktopDirectML Condition="'$(_DesktopDirectML)' == '' And Exists('..\Baballonia.Desktop\bin\$(Configuration)\$(TargetFramework)\DirectML.dll')">..\Baballonia.Desktop\bin\$(Configuration)\$(TargetFramework)\DirectML.dll</_DesktopDirectML>
+        </PropertyGroup>
+        <Copy SourceFiles="$(_DesktopDirectML)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'$(_DesktopDirectML)' != ''" />
+    </Target>
 
 </Project>

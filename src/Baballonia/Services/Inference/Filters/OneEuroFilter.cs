@@ -5,6 +5,8 @@ namespace Baballonia.Services.Inference.Filters;
 
 public class OneEuroFilter : IFilter
 {
+    private static readonly double InvStopwatchFrequency = 1.0 / Stopwatch.Frequency;
+
     private readonly float _minCutoff;
     private readonly float _beta;
     private readonly float[] _previousDerivative;
@@ -28,39 +30,55 @@ public class OneEuroFilter : IFilter
 
     private float[] FilterCore(float[] x, bool owned)
     {
-        if (x.Length != _previous.Length)
-            throw new ArgumentException($"Input shape does not match initial shape. Expected: {_previous.Length}, got: {x.Length}");
+        var previous = _previous;
+        if (x.Length != previous.Length)
+            throw new ArgumentException($"Input shape does not match initial shape. Expected: {previous.Length}, got: {x.Length}");
 
         var now = Stopwatch.GetTimestamp();
-        var elapsed = (float)((now - _lastTimestamp) / (double)Stopwatch.Frequency);
+        var elapsed = (float)((now - _lastTimestamp) * InvStopwatchFrequency);
         _lastTimestamp = now;
-        if (elapsed == 0)
+        if (elapsed <= 0f)
         {
-            x.CopyTo(_previous, 0);
-            return x;
+            x.CopyTo(previous, 0);
+            return owned ? x : (float[])x.Clone();
+        }
+
+        float tauElapsed = MathF.Tau * elapsed;
+        var output = owned ? x : new float[x.Length];
+
+        if (_beta == 0f)
+        {
+            float r = tauElapsed * _minCutoff;
+            float alpha = r / (r + 1f);
+            for (int i = 0; i < x.Length; i++)
+            {
+                float prev = previous[i];
+                previous[i] = output[i] = prev + alpha * (x[i] - prev);
+            }
+            return output;
         }
 
         // The derivative cutoff is 1 Hz for every channel.
-        float derivativeAlpha = SmoothingFactor(elapsed, 1f);
-        var output = owned ? x : new float[x.Length];
+        float invElapsed = 1f / elapsed;
+        float derivativeAlpha = tauElapsed / (tauElapsed + 1f);
+        float minCutoff = _minCutoff;
+        float beta = _beta;
+        var previousDerivative = _previousDerivative;
+
         for (int i = 0; i < x.Length; i++)
         {
-            float previous = _previous[i];
-            float derivative = (x[i] - previous) / elapsed;
-            float smoothed = derivativeAlpha * derivative + (1 - derivativeAlpha) * _previousDerivative[i];
-            _previousDerivative[i] = smoothed;
+            float prev = previous[i];
+            float val = x[i];
+            float derivative = (val - prev) * invElapsed;
+            float prevDeriv = previousDerivative[i];
+            float smoothed = prevDeriv + derivativeAlpha * (derivative - prevDeriv);
+            previousDerivative[i] = smoothed;
 
-            float cutoff = _minCutoff + _beta * MathF.Abs(smoothed);
-            float alpha = SmoothingFactor(elapsed, cutoff);
-            _previous[i] = output[i] = alpha * x[i] + (1 - alpha) * previous;
+            float r = tauElapsed * (minCutoff + beta * MathF.Abs(smoothed));
+            float alpha = r / (r + 1f);
+            previous[i] = output[i] = prev + alpha * (val - prev);
         }
 
         return output;
-    }
-
-    private static float SmoothingFactor(float elapsed, float cutoff)
-    {
-        float r = MathF.Tau * cutoff * elapsed;
-        return r / (r + 1);
     }
 }

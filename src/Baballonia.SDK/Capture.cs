@@ -11,10 +11,13 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
 {
     protected ILogger Logger = logger;
     private Mat? _rawMat;
+    private Mat? _recycledMat1;
+    private Mat? _recycledMat2;
     private readonly object _rawMatLock = new();
     private readonly ManualResetEvent _frameReady = new(false);
     private volatile bool _disposed;
     private volatile bool _isReady;
+    private volatile bool _preferGrayscale;
     private long _framesReceived;
     private long _lastFrameReceivedUtcTicks;
 
@@ -23,6 +26,10 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
     /// owned by this capture. A waiter may also wake when the capture shuts down.
     /// </summary>
     public WaitHandle FrameWaitHandle => _frameReady;
+    public bool HasPendingFrame => Volatile.Read(ref _rawMat) is not null;
+    protected bool PreferGrayscale => _preferGrayscale;
+    public void SetPreferGrayscale(bool preferGrayscale) => _preferGrayscale = preferGrayscale;
+    protected virtual bool EnableMatRecycling => false;
     public bool IsDisposed => _disposed;
     public long FramesReceived => Volatile.Read(ref _framesReceived);
     public DateTimeOffset? LastFrameReceivedUtc
@@ -57,6 +64,63 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
         }
     }
 
+    protected Mat? RentRecycledMat()
+    {
+        if (!EnableMatRecycling) return null;
+        lock (_rawMatLock)
+        {
+            if (_recycledMat1 is { } first)
+            {
+                _recycledMat1 = null;
+                return first;
+            }
+            if (_recycledMat2 is { } second)
+            {
+                _recycledMat2 = null;
+                return second;
+            }
+            return null;
+        }
+    }
+
+    private Mat? TryStoreRecycledLocked(Mat mat)
+    {
+        if (_disposed)
+            return mat;
+        if (ReferenceEquals(_rawMat, mat) || ReferenceEquals(_recycledMat1, mat) || ReferenceEquals(_recycledMat2, mat))
+            return null;
+        if (_recycledMat1 is null)
+        {
+            _recycledMat1 = mat;
+            return null;
+        }
+        if (_recycledMat2 is null)
+        {
+            _recycledMat2 = mat;
+            return null;
+        }
+
+        var evicted = _recycledMat1;
+        _recycledMat1 = mat;
+        return evicted;
+    }
+
+    public void RecycleRawMat(Mat mat)
+    {
+        if (!EnableMatRecycling || mat.IsDisposed || mat.IsSubmatrix())
+        {
+            mat.Dispose();
+            return;
+        }
+
+        Mat? replaced;
+        lock (_rawMatLock)
+        {
+            replaced = TryStoreRecycledLocked(mat);
+        }
+        replaced?.Dispose();
+    }
+
     /// <summary>
     /// Sets current Mat object that can be acquired by someone else. <br/>
     /// The caller gives up the responsibility for the object <br/>
@@ -84,12 +148,33 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
                 Volatile.Write(ref _framesReceived, _framesReceived + 1);
                 // Keep one slot. Replacement leaves the signal set, even under overload.
                 if (dropped == null) _frameReady.Set();
+
+                if (dropped != null && EnableMatRecycling && !dropped.IsDisposed && !dropped.IsSubmatrix())
+                    dropped = TryStoreRecycledLocked(dropped);
             }
         }
         dropped?.Dispose();
     }
 
-    protected void ClearRawMat() => AcquireRawMat()?.Dispose();
+    protected void ClearRawMat()
+    {
+        Mat? raw;
+        Mat? recycled1;
+        Mat? recycled2;
+        lock (_rawMatLock)
+        {
+            raw = _rawMat;
+            _rawMat = null;
+            if (raw != null && !_disposed) _frameReady.Reset();
+            recycled1 = _recycledMat1;
+            _recycledMat1 = null;
+            recycled2 = _recycledMat2;
+            _recycledMat2 = null;
+        }
+        raw?.Dispose();
+        recycled1?.Dispose();
+        recycled2?.Dispose();
+    }
 
     /// <summary>
     /// Is this Capture source ready to produce data?
@@ -132,6 +217,10 @@ public abstract class Capture(string source, ILogger logger) : IDisposable
             _frameReady.Dispose();
             _rawMat?.Dispose();
             _rawMat = null;
+            _recycledMat1?.Dispose();
+            _recycledMat1 = null;
+            _recycledMat2?.Dispose();
+            _recycledMat2 = null;
         }
     }
 }

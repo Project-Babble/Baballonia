@@ -1,6 +1,7 @@
 ﻿using Avalonia.Threading;
 using Baballonia.Services.events;
 using Baballonia.Services.Inference;
+using Baballonia.Services.Inference.VideoSources;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Threading;
@@ -42,28 +43,94 @@ public class ProcessingLoopService : IDisposable
         _faceThread = new Thread(() => Run(_face, () => facePipelineManager.StopCamera(),
             ex => facePipelineEventBus.Publish(new FacePipelineEvents.ExceptionEvent(ex))))
             { IsBackground = true, Name = "FaceInference" };
+        TryBoostPriority(_eyeThread);
+        TryBoostPriority(_faceThread);
         _eyeThread.Start();
         _faceThread.Start();
     }
+
+    private static void TryBoostPriority(Thread thread)
+    {
+        try
+        {
+            thread.Priority = ThreadPriority.AboveNormal;
+        }
+        catch
+        {
+            // Some restricted platforms disallow raising thread priority.
+        }
+    }
+
+    private static bool HasPendingFrame(IVideoSource source) => source switch
+    {
+        SingleCameraSource single => single.HasPendingFrame,
+        DualCameraSource dual => dual.HasPendingFrame,
+        _ => false
+    };
+
+    private const int CoalesceMissThreshold = 3;
+    private const int CoalesceBackoffFrames = 60;
 
     private void Run(DefaultProcessingPipeline pipeline, Action stop, Action<Exception> report)
     {
         var eye = ReferenceEquals(pipeline, _eye);
         int failures = 0;
+        int coalesceMisses = 0;
+        int coalesceSkipRemaining = 0;
+        IVideoSource? source = null;
+        int sourceVersion = -1;
+        WaitHandle[] signals = [];
         WaitHandle[]? previous = null;
         WaitHandle[] waitSet = [];
+        WaitHandle[] coalesceWithLeft = [];
+        WaitHandle[] coalesceWithRight = [];
+        bool refreshSource = true;
 
         while (!_stopping)
         {
             float[]? result;
             try
             {
-                IVideoSource? source;
-                WaitHandle[] signals;
-                lock (pipeline.SyncRoot)
+                if (refreshSource || sourceVersion != pipeline.SourceVersion)
                 {
-                    source = pipeline.VideoSource;
-                    signals = source?.GetFrameWaitHandles() ?? [];
+                    lock (pipeline.SyncRoot)
+                    {
+                        source = pipeline.VideoSource;
+                        sourceVersion = pipeline.SourceVersion;
+                        signals = source?.GetFrameWaitHandles() ?? [];
+                    }
+
+                    if (signals.Length > 0)
+                    {
+                        if (!ReferenceEquals(previous, signals))
+                        {
+                            waitSet = [pipeline.SourceChanged, .. signals];
+                            previous = signals;
+                            coalesceMisses = 0;
+                            coalesceSkipRemaining = 0;
+                            if (signals.Length == 2)
+                            {
+                                coalesceWithRight = [pipeline.SourceChanged, signals[1]];
+                                coalesceWithLeft = [pipeline.SourceChanged, signals[0]];
+                            }
+                            else
+                            {
+                                coalesceWithRight = [];
+                                coalesceWithLeft = [];
+                            }
+                        }
+                    }
+                    else
+                    {
+                        previous = null;
+                        waitSet = [];
+                        coalesceWithRight = [];
+                        coalesceWithLeft = [];
+                        coalesceMisses = 0;
+                        coalesceSkipRemaining = 0;
+                    }
+
+                    refreshSource = false;
                 }
 
                 // SourceChanged also wakes an idle worker on resume, shutdown and camera swaps.
@@ -71,38 +138,102 @@ public class ProcessingLoopService : IDisposable
                 {
                     if (source == null) failures = 0;
                     pipeline.SourceChanged.WaitOne();
+                    refreshSource = true;
                     continue;
                 }
 
                 if (signals.Length == 0)
                 {
                     // Preserve support for third-party sources without a frame notification.
-                    if (pipeline.SourceChanged.WaitOne(10)) continue;
-                }
-                else
-                {
-                    if (!ReferenceEquals(previous, signals))
+                    if (pipeline.SourceChanged.WaitOne(10))
                     {
-                        waitSet = [pipeline.SourceChanged, .. signals];
-                        previous = signals;
+                        refreshSource = true;
+                        continue;
                     }
-
+                    // Re-read on next iteration in case the source begins supplying wait handles.
+                    refreshSource = true;
+                }
+                else if (!HasPendingFrame(source))
+                {
+                    int woken;
                     try
                     {
-                        if (WaitHandle.WaitAny(waitSet) == 0) continue;
+                        woken = WaitHandle.WaitAny(waitSet);
                     }
                     catch (ObjectDisposedException)
                     {
                         // Detachment or an unplug can close the borrowed handle before WaitAny.
                         // Re-read the set, backing off if the source still reports a closed handle.
+                        refreshSource = true;
                         pipeline.SourceChanged.WaitOne(10);
                         continue;
+                    }
+
+                    if (woken == 0)
+                    {
+                        refreshSource = true;
+                        continue;
+                    }
+
+                    // Adaptively coalesce closely aligned dual-eye cameras into a single inference pass.
+                    // Avoids adding 1-2 ms of dead latency per frame when eye cameras run out of phase.
+                    if (source is DualCameraSource { HasTwoLiveFeeds: true } dual &&
+                        signals.Length == 2 && (woken == 1 || woken == 2))
+                    {
+                        var peerReady = woken == 1 ? dual.HasPendingRight : dual.HasPendingLeft;
+                        if (peerReady)
+                        {
+                            coalesceMisses = 0;
+                            coalesceSkipRemaining = 0;
+                        }
+                        else if (coalesceSkipRemaining > 0)
+                        {
+                            coalesceSkipRemaining--;
+                        }
+                        else
+                        {
+                            var coalesceSet = woken == 1 ? coalesceWithRight : coalesceWithLeft;
+                            var otherSignal = coalesceSet[1];
+                            try
+                            {
+                                if (otherSignal is ManualResetEvent)
+                                {
+                                    var waitResult = WaitHandle.WaitAny(coalesceSet, 1);
+                                    if (waitResult == 0)
+                                    {
+                                        refreshSource = true;
+                                        continue;
+                                    }
+
+                                    if (waitResult == 1)
+                                    {
+                                        coalesceMisses = 0;
+                                    }
+                                    else if (++coalesceMisses >= CoalesceMissThreshold)
+                                    {
+                                        // After 3 consecutive timeouts, disable the 1 ms wait for 60 frames,
+                                        // then probe once in case camera phase drifted into alignment.
+                                        coalesceMisses = CoalesceMissThreshold - 1;
+                                        coalesceSkipRemaining = CoalesceBackoffFrames;
+                                    }
+                                }
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                                refreshSource = true;
+                                continue;
+                            }
+                        }
                     }
                 }
 
                 lock (pipeline.SyncRoot)
                 {
-                    if (_stopping || _paused || !ReferenceEquals(source, pipeline.VideoSource)) continue;
+                    if (_stopping || _paused || !ReferenceEquals(source, pipeline.VideoSource))
+                    {
+                        refreshSource = true;
+                        continue;
+                    }
                     result = pipeline.RunUpdate();
                 }
                 failures = 0;
@@ -110,6 +241,7 @@ public class ProcessingLoopService : IDisposable
             catch (Exception ex)
             {
                 if (_stopping) return;
+                refreshSource = true;
                 _logger.LogError(ex, "{Worker} failed on {Count} consecutive frames", Thread.CurrentThread.Name, ++failures);
                 if (failures <= 3) continue;
                 failures = 0;

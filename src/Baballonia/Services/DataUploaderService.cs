@@ -5,6 +5,7 @@ using Baballonia.Contracts;
 using System;
 using System.IO;
 using System.Security.Cryptography;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Baballonia.Services;
@@ -65,7 +66,8 @@ cGmQGUQ2S2mcUlUC5lN2EMkuJybKiMeALJNEk2IqBi/rZIWrCzHTcuuvjSOjyck0
             FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536,
             FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
         PutObjectRequest request;
-        await using (var source = File.OpenRead(pathToFile))
+        await using (var source = new FileStream(pathToFile, FileMode.Open, FileAccess.Read, FileShare.Read,
+                         65536, FileOptions.Asynchronous | FileOptions.SequentialScan))
             request = await PrepareUploadAsync(source, payload, _publicRsa, uniqueName);
         await _uploaderClient.PutObjectAsync(request);
     }
@@ -76,18 +78,21 @@ cGmQGUQ2S2mcUlUC5lN2EMkuJybKiMeALJNEk2IqBi/rZIWrCzHTcuuvjSOjyck0
         aes.GenerateKey();
         aes.GenerateIV();
 
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using var hashingPayload = new HashingWriteStream(payload, sha256);
+
         var encryptedKey = publicKey.Encrypt(aes.Key, RSAEncryptionPadding.OaepSHA256);
-        await payload.WriteAsync(BitConverter.GetBytes(encryptedKey.Length));
-        await payload.WriteAsync(encryptedKey);
-        await payload.WriteAsync(aes.IV);
+        await hashingPayload.WriteAsync(BitConverter.GetBytes(encryptedKey.Length));
+        await hashingPayload.WriteAsync(encryptedKey);
+        await hashingPayload.WriteAsync(aes.IV);
         using (var encryptor = aes.CreateEncryptor())
-        await using (var encrypted = new CryptoStream(payload, encryptor, CryptoStreamMode.Write, leaveOpen: true))
+        await using (var encrypted = new CryptoStream(hashingPayload, encryptor, CryptoStreamMode.Write, leaveOpen: true))
         {
             await source.CopyToAsync(encrypted, 65536);
         }
 
-        payload.Position = 0;
-        var checksum = await SHA256.HashDataAsync(payload);
+        await hashingPayload.FlushAsync();
+        var checksum = sha256.GetHashAndReset();
         payload.Position = 0;
         return new PutObjectRequest
         {
@@ -96,5 +101,56 @@ cGmQGUQ2S2mcUlUC5lN2EMkuJybKiMeALJNEk2IqBi/rZIWrCzHTcuuvjSOjyck0
             ChecksumSHA256 = Convert.ToBase64String(checksum),
             InputStream = payload
         };
+    }
+
+    private sealed class HashingWriteStream(Stream inner, IncrementalHash hash) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => inner.Length;
+        public override long Position
+        {
+            get => inner.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            hash.AppendData(buffer, offset, count);
+            inner.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            hash.AppendData(buffer);
+            inner.Write(buffer);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            ReadOnlySpan<byte> single = [value];
+            hash.AppendData(single);
+            inner.WriteByte(value);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            hash.AppendData(buffer, offset, count);
+            return inner.WriteAsync(buffer, offset, count, cancellationToken);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            hash.AppendData(buffer.Span);
+            return inner.WriteAsync(buffer, cancellationToken);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 }

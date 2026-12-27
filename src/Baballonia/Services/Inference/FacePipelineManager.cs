@@ -5,7 +5,6 @@ using Baballonia.Services.Inference.VideoSources;
 using Microsoft.Extensions.Logging;
 using System;
 using System.IO;
-using System.Security.Cryptography;
 using System.Threading.Tasks;
 
 namespace Baballonia.Services.Inference;
@@ -147,13 +146,5 @@ public class FacePipelineManager
     {
         lock (_pipeline.SyncRoot)
             _pipeline.Filter = filter;
-    }
-
-    public static string GenerateMD5(string filepath)
-    {
-        using var stream = File.OpenRead(filepath);
-        using var md5 = MD5.Create();
-        var hash = md5.ComputeHash(stream);
-        return BitConverter.ToString(hash).Replace("-", "");
     }
 }

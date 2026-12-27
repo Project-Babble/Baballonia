@@ -47,19 +47,30 @@ public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(sou
             if (pix.width < VFTCommon.TrackingWidth)
                 throw new InvalidDataException("VFT frame is narrower than the tracking region.");
             var stride = Math.Max(pix.bytesperline, pix.width * 2L);
+            var height = checked((int)pix.height);
+            var minLength = stride * pix.height;
             using var processor = new VFTCommon.FrameProcessor();
+            var extracted = false;
 
             void Decode(IntPtr data, int length)
             {
-                if (length < stride * pix.height) return;
-                SetRawMat(processor.Process(data, (int)pix.height, stride));
+                if (length < minLength) return;
+                processor.Extract(data, height, stride);
+                extracted = true;
             }
 
             IsReady = true;
             opened.TrySetResult(true);
             Action<IntPtr, int> process = Decode;
             while (!_stopRequested)
+            {
+                extracted = false;
                 device.ReadLatestFrame(process, 100);
+                if (extracted && !_stopRequested)
+                {
+                    SetRawMat(processor.Finish());
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -85,9 +96,9 @@ public sealed class LinuxVftCapture(string source, ILogger logger) : Capture(sou
 
             device.SetState(setActive);
         }
-        catch(Exception e)
+        catch (Exception e)
         {
-            Logger.LogError(e.Message);
+            Logger.LogError(e, "Failed to set VFT tracker state on {Address}", address);
         }
     }
 

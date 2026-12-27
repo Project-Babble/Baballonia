@@ -1,12 +1,32 @@
 using Microsoft.Extensions.Logging;
 using System.Net;
 using System.Net.Sockets;
+using System.Numerics;
 using VRCFaceTracking.Core.Params.Expressions;
 
 namespace VRCFaceTracking.Baballonia;
 
 public class BabbleOsc
 {
+    private const int UnknownChannelId = -1;
+    private const int FaceChannelCount = 45;
+    private const int LeftEyeLidId = 47;
+    private const int RightEyeLidId = 53;
+    // Channels 0..59 (45 face + 15 non-pupil eye) are resettable on link disconnect and fit in a 64-bit mask.
+    // Channels 60..65 are pupil/dilation controls, which ResetLinkValues intentionally preserves.
+    private const int ResettableChannelCount = 60;
+
+    private static readonly Func<string, int> ResolveChannelIdDelegate = ResolveChannelId;
+    private static readonly Action<ApplyState, int, float> ApplyResolvedDelegate =
+        static (state, id, value) => state.Osc.ApplyByIdUnlocked(id, value, state.Eye, state.Expression, state.FromLink);
+
+    private readonly struct ApplyState(BabbleOsc osc, bool eye, bool expression, bool fromLink)
+    {
+        public readonly BabbleOsc Osc = osc;
+        public readonly bool Eye = eye;
+        public readonly bool Expression = expression;
+        public readonly bool FromLink = fromLink;
+    }
 
     private readonly Socket _receiver;
     private volatile bool _loop = true;
@@ -17,8 +37,10 @@ public class BabbleOsc
     private const float MaxPupilMm = 8f;
 
     private readonly object _applyLock = new();
+    private readonly OscPacket _localReader = new();
+    private readonly OscPacket _linkReader = new();
 
-    private readonly HashSet<string> _linkAddresses = new(StringComparer.OrdinalIgnoreCase);
+    private ulong _linkMask;
 
     private volatile bool _eye;
 
@@ -69,15 +91,13 @@ public class BabbleOsc
     private void ListenLoop()
     {
         byte[] buffer = new byte[4096];
-        var reader = new OscPacket();
-        EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
-        Action<string, float> apply = (address, value) => Apply(address, value, fromLink: false);
+        var remote = new SocketAddress(AddressFamily.InterNetwork);
         while (_loop)
         {
             try
             {
-                int len = _receiver.ReceiveFrom(buffer, ref remote);
-                var local = IPAddress.IsLoopback(((IPEndPoint)remote).Address);
+                int len = _receiver.ReceiveFrom(buffer.AsSpan(), SocketFlags.None, remote);
+                var local = remote.Size >= 8 && remote[4] == 127;
                 if (!local && !_openToNetwork)
                     continue;
 
@@ -88,11 +108,29 @@ public class BabbleOsc
                     InitRequested?.Invoke(eye, face);
                     continue;
                 }
-                reader.ForEachFloat(packet, apply);
+                ApplyPacket(packet, fromLink: false);
             }
             catch (ObjectDisposedException) when (!_loop) { break; }
             catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut) { }
             catch (SocketException) { Thread.Sleep(50); }
+        }
+    }
+
+    /// <summary>
+    /// Parses and applies all float messages in an OSC packet or bundle under a single lock acquisition.
+    /// </summary>
+    public void ApplyPacket(ReadOnlySpan<byte> packet, bool fromLink)
+    {
+        bool eye = _eye;
+        bool expression = _expression;
+        if (!eye && !expression)
+            return;
+
+        lock (_applyLock)
+        {
+            var reader = fromLink ? _linkReader : _localReader;
+            var state = new ApplyState(this, eye, expression, fromLink);
+            reader.ForEachFloatId(packet, ResolveChannelIdDelegate, state, ApplyResolvedDelegate);
         }
     }
 
@@ -102,273 +140,266 @@ public class BabbleOsc
     /// </summary>
     public void Apply(string address, float value, bool fromLink)
     {
-        // Only write what this module claimed in Initialize: the rest belongs to other modules. Every eye address
-        // (gaze, lid, widen, squint, brow, pupil) has "Eye" in it, and no face address does.
+        // Only write what this module claimed in Initialize: the rest belongs to other modules.
         if (!float.IsFinite(value))
             return;
-        bool isEye = address.Contains("Eye", StringComparison.OrdinalIgnoreCase);
-        if (isEye ? !_eye : !_expression)
+        bool eye = _eye;
+        bool expression = _expression;
+        if (!eye && !expression)
+            return;
+
+        var id = ResolveChannelId(address);
+        if (id < 0)
             return;
 
         lock (_applyLock)
         {
-            switch (address)
-            {
-                /* mouth params */
-                case "/cheekPuffLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.CheekPuffLeft].Weight = value;
-                    break;
-                case "/cheekPuffRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.CheekPuffRight].Weight = value;
-                    break;
-                case "/cheekSuckLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.CheekSuckLeft].Weight = value;
-                    break;
-                case "/cheekSuckRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.CheekSuckRight].Weight = value;
-                    break;
-                case "/jawOpen":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.JawOpen].Weight = value;
-                    break;
-                case "/jawForward":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.JawForward].Weight = value;
-                    break;
-                case "/jawLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.JawLeft].Weight = value;
-                    break;
-                case "/jawRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.JawRight].Weight = value;
-                    break;
-                case "/noseSneerLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.NoseSneerLeft].Weight = value;
-                    break;
-                case "/noseSneerRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.NoseSneerRight].Weight = value;
-                    break;
-                case "/mouthFunnel":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipFunnelLowerLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipFunnelLowerRight].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipFunnelUpperLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipFunnelUpperRight].Weight = value;
-                    break;
-                case "/mouthPucker":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipPuckerLowerLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipPuckerLowerRight].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipPuckerUpperLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipPuckerUpperRight].Weight = value;
-                    break;
-                case "/mouthLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthUpperLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthLowerLeft].Weight = value;
-                    break;
-                case "/mouthRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthUpperRight].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthLowerRight].Weight = value;
-                    break;
-                case "/mouthRollUpper":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipSuckUpperLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipSuckUpperRight].Weight = value;
-                    break;
-                case "/mouthRollLower":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipSuckLowerLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.LipSuckLowerRight].Weight = value;
-                    break;
-                case "/mouthShrugUpper":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthRaiserUpper].Weight = value;
-                    break;
-                case "/mouthShrugLower":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthRaiserLower].Weight = value;
-                    break;
-                case "/mouthClose":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthClosed].Weight = value;
-                    break;
-                case "/mouthSmileLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthCornerPullLeft].Weight = value;
-                    break;
-                case "/mouthSmileRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthCornerPullRight].Weight = value;
-                    break;
-                case "/mouthFrownLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthFrownLeft].Weight = value;
-                    break;
-                case "/mouthFrownRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthFrownRight].Weight = value;
-                    break;
-                case "/mouthDimpleLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthDimpleLeft].Weight = value;
-                    break;
-                case "/mouthDimpleRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthDimpleRight].Weight = value;
-                    break;
-                case "/mouthUpperUpLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthUpperUpLeft].Weight = value;
-                    break;
-                case "/mouthUpperUpRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthUpperUpRight].Weight = value;
-                    break;
-                case "/mouthLowerDownLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthLowerDownLeft].Weight = value;
-                    break;
-                case "/mouthLowerDownRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthLowerDownRight].Weight = value;
-                    break;
-                case "/mouthPressLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthPressLeft].Weight = value;
-                    break;
-                case "/mouthPressRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthPressRight].Weight = value;
-                    break;
-                case "/mouthStretchLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthStretchLeft].Weight = value;
-                    break;
-                case "/mouthStretchRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.MouthStretchRight].Weight = value;
-                    break;
-                case "/tongueOut":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueOut].Weight = value;
-                    break;
-                case "/tongueUp":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueUp].Weight = value;
-                    break;
-                case "/tongueDown":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueDown].Weight = value;
-                    break;
-                case "/tongueLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueLeft].Weight = value;
-                    break;
-                case "/tongueRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueRight].Weight = value;
-                    break;
-                case "/tongueRoll":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueRoll].Weight = value;
-                    break;
-                case "/tongueBendDown":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueBendDown].Weight = value;
-                    break;
-                case "/tongueCurlUp":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueCurlUp].Weight = value;
-                    break;
-                case "/tongueSquish":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueSquish].Weight = value;
-                    break;
-                case "/tongueFlat":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueFlat].Weight = value;
-                    break;
-                case "/tongueTwistLeft":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueTwistLeft].Weight = value;
-                    break;
-                case "/tongueTwistRight":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.TongueTwistRight].Weight = value;
-                    break;
+            ApplyByIdUnlocked(id, value, eye, expression, fromLink);
+        }
+    }
 
+    private void ApplyByIdUnlocked(int id, float value, bool eye, bool expression, bool fromLink)
+    {
+        if (id < 0 || !float.IsFinite(value))
+            return;
 
-                /* eye params */
-                case "/LeftEyeX":
-                case "/leftEyeX":
-                    UnifiedTracking.Data.Eye.Left.Gaze.x = value;
-                    break;
-                case "/LeftEyeY":
-                case "/leftEyeY":
-                    UnifiedTracking.Data.Eye.Left.Gaze.y = value;
-                    break;
-                case "/LeftEyeLid":
-                case "/leftEyeLid":
-                    UnifiedTracking.Data.Eye.Left.Openness = value;
-                    break;
-                case "/LeftEyeWiden":
-                case "/leftEyeWiden":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value;
-                    break;
-                case "/LeftEyeSquint":
-                case "/leftEyeSquint":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.EyeSquintLeft].Weight = value;
-                    break;
-                case "/LeftEyeBrow":
-                case "/leftEyeBrow":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value;
-                    break;
-                case "/RightEyeX":
-                case "/rightEyeX":
-                    UnifiedTracking.Data.Eye.Right.Gaze.x = value;
-                    break;
-                case "/RightEyeY":
-                case "/rightEyeY":
-                    UnifiedTracking.Data.Eye.Right.Gaze.y = value;
-                    break;
-                case "/RightEyeLid":
-                case "/rightEyeLid":
-                    UnifiedTracking.Data.Eye.Right.Openness = value;
-                    break;
-                case "/RightEyeWiden":
-                case "/rightEyeWiden":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value;
-                    break;
-                case "/RightEyeSquint":
-                case "/rightEyeSquint":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.EyeSquintRight].Weight = value;
-                    break;
-                case "/RightEyeBrow":
-                case "/rightEyeBrow":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value;
-                    break;
+        if (!TryApplyById(id, value, eye, expression))
+            return;
 
-                /* pupil dilation. VRCFaceTracking normalizes PupilDiameter_MM across the smallest and largest
-                   diameters it has seen to make v2/PupilDilation, and exports the diameters themselves as
-                   v2/PupilDiameterLeft / v2/PupilDiameterRight (mm * 0.1). Senders that measure a real diameter
-                   use the *PupilDiameter addresses; senders that only have a normalized 0..1 dilation (0 =
-                   constricted, 1 = dilated) use the *Dilation ones and are spread over a nominal human 2..8 mm. */
-                case "/LeftEyePupilDiameter":
-                case "/leftEyePupilDiameter":
-                    UnifiedTracking.Data.Eye.Left.PupilDiameter_MM = value;
-                    break;
-                case "/RightEyePupilDiameter":
-                case "/rightEyePupilDiameter":
-                    UnifiedTracking.Data.Eye.Right.PupilDiameter_MM = value;
-                    break;
-                case "/CombinedEyePupilDiameter":
-                case "/combinedEyePupilDiameter":
-                    UnifiedTracking.Data.Eye.Left.PupilDiameter_MM = value;
-                    UnifiedTracking.Data.Eye.Right.PupilDiameter_MM = value;
-                    break;
-                case "/LeftEyeDilation":
-                case "/leftEyeDilation":
-                    UnifiedTracking.Data.Eye.Left.PupilDiameter_MM = DilationToMm(value);
-                    break;
-                case "/RightEyeDilation":
-                case "/rightEyeDilation":
-                    UnifiedTracking.Data.Eye.Right.PupilDiameter_MM = DilationToMm(value);
-                    break;
-                case "/CombinedEyeDilation":
-                case "/combinedEyeDilation":
-                    UnifiedTracking.Data.Eye.Left.PupilDiameter_MM = DilationToMm(value);
-                    UnifiedTracking.Data.Eye.Right.PupilDiameter_MM = DilationToMm(value);
-                    break;
-
-                /* combined eye params (single value driving both eyes) */
-                case "/CombinedEyeWiden":
-                case "/combinedEyeWiden":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value;
-                    break;
-                case "/CombinedEyeSquint":
-                case "/combinedEyeSquint":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.EyeSquintLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.EyeSquintRight].Weight = value;
-                    break;
-                case "/CombinedEyeBrow":
-                case "/combinedEyeBrow":
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value;
-                    UnifiedTracking.Data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value;
-                    break;
-                default:
-                    return;
-            }
-
-            // Remember only recognized controls. The two eye address casings name the same control.
+        // Remember only recognized resettable controls. Both eye address casings share the same ID.
+        if ((uint)id < ResettableChannelCount)
+        {
+            var bit = 1UL << id;
             if (fromLink)
-                _linkAddresses.Add(address);
-            else if (_linkAddresses.Count != 0)
-                _linkAddresses.Remove(address);
+                _linkMask |= bit;
+            else if ((_linkMask & bit) != 0)
+                _linkMask &= ~bit;
+        }
+    }
+
+    internal static int ResolveChannelId(string address) => address switch
+    {
+        /* mouth params (0..44) */
+        "/cheekPuffLeft" => 0,
+        "/cheekPuffRight" => 1,
+        "/cheekSuckLeft" => 2,
+        "/cheekSuckRight" => 3,
+        "/jawOpen" => 4,
+        "/jawForward" => 5,
+        "/jawLeft" => 6,
+        "/jawRight" => 7,
+        "/noseSneerLeft" => 8,
+        "/noseSneerRight" => 9,
+        "/mouthFunnel" => 10,
+        "/mouthPucker" => 11,
+        "/mouthLeft" => 12,
+        "/mouthRight" => 13,
+        "/mouthRollUpper" => 14,
+        "/mouthRollLower" => 15,
+        "/mouthShrugUpper" => 16,
+        "/mouthShrugLower" => 17,
+        "/mouthClose" => 18,
+        "/mouthSmileLeft" => 19,
+        "/mouthSmileRight" => 20,
+        "/mouthFrownLeft" => 21,
+        "/mouthFrownRight" => 22,
+        "/mouthDimpleLeft" => 23,
+        "/mouthDimpleRight" => 24,
+        "/mouthUpperUpLeft" => 25,
+        "/mouthUpperUpRight" => 26,
+        "/mouthLowerDownLeft" => 27,
+        "/mouthLowerDownRight" => 28,
+        "/mouthPressLeft" => 29,
+        "/mouthPressRight" => 30,
+        "/mouthStretchLeft" => 31,
+        "/mouthStretchRight" => 32,
+        "/tongueOut" => 33,
+        "/tongueUp" => 34,
+        "/tongueDown" => 35,
+        "/tongueLeft" => 36,
+        "/tongueRight" => 37,
+        "/tongueRoll" => 38,
+        "/tongueBendDown" => 39,
+        "/tongueCurlUp" => 40,
+        "/tongueSquish" => 41,
+        "/tongueFlat" => 42,
+        "/tongueTwistLeft" => 43,
+        "/tongueTwistRight" => 44,
+
+        /* resettable eye params (45..59) */
+        "/LeftEyeX" or "/leftEyeX" => 45,
+        "/LeftEyeY" or "/leftEyeY" => 46,
+        "/LeftEyeLid" or "/leftEyeLid" => LeftEyeLidId,
+        "/LeftEyeWiden" or "/leftEyeWiden" => 48,
+        "/LeftEyeSquint" or "/leftEyeSquint" => 49,
+        "/LeftEyeBrow" or "/leftEyeBrow" => 50,
+        "/RightEyeX" or "/rightEyeX" => 51,
+        "/RightEyeY" or "/rightEyeY" => 52,
+        "/RightEyeLid" or "/rightEyeLid" => RightEyeLidId,
+        "/RightEyeWiden" or "/rightEyeWiden" => 54,
+        "/RightEyeSquint" or "/rightEyeSquint" => 55,
+        "/RightEyeBrow" or "/rightEyeBrow" => 56,
+        "/CombinedEyeWiden" or "/combinedEyeWiden" => 57,
+        "/CombinedEyeSquint" or "/combinedEyeSquint" => 58,
+        "/CombinedEyeBrow" or "/combinedEyeBrow" => 59,
+
+        /* pupil / dilation eye params (60..65, preserved on link reset) */
+        "/LeftEyePupilDiameter" or "/leftEyePupilDiameter" => 60,
+        "/RightEyePupilDiameter" or "/rightEyePupilDiameter" => 61,
+        "/CombinedEyePupilDiameter" or "/combinedEyePupilDiameter" => 62,
+        "/LeftEyeDilation" or "/leftEyeDilation" => 63,
+        "/RightEyeDilation" or "/rightEyeDilation" => 64,
+        "/CombinedEyeDilation" or "/combinedEyeDilation" => 65,
+
+        _ => UnknownChannelId,
+    };
+
+    private static bool TryApplyById(int id, float value, bool eye, bool expression)
+    {
+        var data = UnifiedTracking.Data;
+        if (id < FaceChannelCount)
+        {
+            if (!expression)
+                return false;
+
+            var shapes = data.Shapes;
+            switch (id)
+            {
+                case 0: shapes[(int)UnifiedExpressions.CheekPuffLeft].Weight = value; return true;
+                case 1: shapes[(int)UnifiedExpressions.CheekPuffRight].Weight = value; return true;
+                case 2: shapes[(int)UnifiedExpressions.CheekSuckLeft].Weight = value; return true;
+                case 3: shapes[(int)UnifiedExpressions.CheekSuckRight].Weight = value; return true;
+                case 4: shapes[(int)UnifiedExpressions.JawOpen].Weight = value; return true;
+                case 5: shapes[(int)UnifiedExpressions.JawForward].Weight = value; return true;
+                case 6: shapes[(int)UnifiedExpressions.JawLeft].Weight = value; return true;
+                case 7: shapes[(int)UnifiedExpressions.JawRight].Weight = value; return true;
+                case 8: shapes[(int)UnifiedExpressions.NoseSneerLeft].Weight = value; return true;
+                case 9: shapes[(int)UnifiedExpressions.NoseSneerRight].Weight = value; return true;
+                case 10:
+                    shapes[(int)UnifiedExpressions.LipFunnelLowerLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.LipFunnelLowerRight].Weight = value;
+                    shapes[(int)UnifiedExpressions.LipFunnelUpperLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.LipFunnelUpperRight].Weight = value;
+                    return true;
+                case 11:
+                    shapes[(int)UnifiedExpressions.LipPuckerLowerLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.LipPuckerLowerRight].Weight = value;
+                    shapes[(int)UnifiedExpressions.LipPuckerUpperLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.LipPuckerUpperRight].Weight = value;
+                    return true;
+                case 12:
+                    shapes[(int)UnifiedExpressions.MouthUpperLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.MouthLowerLeft].Weight = value;
+                    return true;
+                case 13:
+                    shapes[(int)UnifiedExpressions.MouthUpperRight].Weight = value;
+                    shapes[(int)UnifiedExpressions.MouthLowerRight].Weight = value;
+                    return true;
+                case 14:
+                    shapes[(int)UnifiedExpressions.LipSuckUpperLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.LipSuckUpperRight].Weight = value;
+                    return true;
+                case 15:
+                    shapes[(int)UnifiedExpressions.LipSuckLowerLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.LipSuckLowerRight].Weight = value;
+                    return true;
+                case 16: shapes[(int)UnifiedExpressions.MouthRaiserUpper].Weight = value; return true;
+                case 17: shapes[(int)UnifiedExpressions.MouthRaiserLower].Weight = value; return true;
+                case 18: shapes[(int)UnifiedExpressions.MouthClosed].Weight = value; return true;
+                case 19: shapes[(int)UnifiedExpressions.MouthCornerPullLeft].Weight = value; return true;
+                case 20: shapes[(int)UnifiedExpressions.MouthCornerPullRight].Weight = value; return true;
+                case 21: shapes[(int)UnifiedExpressions.MouthFrownLeft].Weight = value; return true;
+                case 22: shapes[(int)UnifiedExpressions.MouthFrownRight].Weight = value; return true;
+                case 23: shapes[(int)UnifiedExpressions.MouthDimpleLeft].Weight = value; return true;
+                case 24: shapes[(int)UnifiedExpressions.MouthDimpleRight].Weight = value; return true;
+                case 25: shapes[(int)UnifiedExpressions.MouthUpperUpLeft].Weight = value; return true;
+                case 26: shapes[(int)UnifiedExpressions.MouthUpperUpRight].Weight = value; return true;
+                case 27: shapes[(int)UnifiedExpressions.MouthLowerDownLeft].Weight = value; return true;
+                case 28: shapes[(int)UnifiedExpressions.MouthLowerDownRight].Weight = value; return true;
+                case 29: shapes[(int)UnifiedExpressions.MouthPressLeft].Weight = value; return true;
+                case 30: shapes[(int)UnifiedExpressions.MouthPressRight].Weight = value; return true;
+                case 31: shapes[(int)UnifiedExpressions.MouthStretchLeft].Weight = value; return true;
+                case 32: shapes[(int)UnifiedExpressions.MouthStretchRight].Weight = value; return true;
+                case 33: shapes[(int)UnifiedExpressions.TongueOut].Weight = value; return true;
+                case 34: shapes[(int)UnifiedExpressions.TongueUp].Weight = value; return true;
+                case 35: shapes[(int)UnifiedExpressions.TongueDown].Weight = value; return true;
+                case 36: shapes[(int)UnifiedExpressions.TongueLeft].Weight = value; return true;
+                case 37: shapes[(int)UnifiedExpressions.TongueRight].Weight = value; return true;
+                case 38: shapes[(int)UnifiedExpressions.TongueRoll].Weight = value; return true;
+                case 39: shapes[(int)UnifiedExpressions.TongueBendDown].Weight = value; return true;
+                case 40: shapes[(int)UnifiedExpressions.TongueCurlUp].Weight = value; return true;
+                case 41: shapes[(int)UnifiedExpressions.TongueSquish].Weight = value; return true;
+                case 42: shapes[(int)UnifiedExpressions.TongueFlat].Weight = value; return true;
+                case 43: shapes[(int)UnifiedExpressions.TongueTwistLeft].Weight = value; return true;
+                case 44: shapes[(int)UnifiedExpressions.TongueTwistRight].Weight = value; return true;
+                default: return false;
+            }
+        }
+
+        if (!eye)
+            return false;
+
+        switch (id)
+        {
+            /* eye params */
+            case 45: data.Eye.Left.Gaze.x = value; return true;
+            case 46: data.Eye.Left.Gaze.y = value; return true;
+            case LeftEyeLidId: data.Eye.Left.Openness = value; return true;
+            case 48: data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value; return true;
+            case 49: data.Shapes[(int)UnifiedExpressions.EyeSquintLeft].Weight = value; return true;
+            case 50: data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value; return true;
+            case 51: data.Eye.Right.Gaze.x = value; return true;
+            case 52: data.Eye.Right.Gaze.y = value; return true;
+            case RightEyeLidId: data.Eye.Right.Openness = value; return true;
+            case 54: data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value; return true;
+            case 55: data.Shapes[(int)UnifiedExpressions.EyeSquintRight].Weight = value; return true;
+            case 56: data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value; return true;
+
+            /* combined eye params (single value driving both eyes) */
+            case 57:
+                data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value;
+                return true;
+            case 58:
+                data.Shapes[(int)UnifiedExpressions.EyeSquintLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.EyeSquintRight].Weight = value;
+                return true;
+            case 59:
+                data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value;
+                return true;
+
+            /* pupil dilation. VRCFaceTracking normalizes PupilDiameter_MM across the smallest and largest
+               diameters it has seen to make v2/PupilDilation, and exports the diameters themselves as
+               v2/PupilDiameterLeft / v2/PupilDiameterRight (mm * 0.1). Senders that measure a real diameter
+               use the *PupilDiameter addresses; senders that only have a normalized 0..1 dilation (0 =
+               constricted, 1 = dilated) use the *Dilation ones and are spread over a nominal human 2..8 mm. */
+            case 60: data.Eye.Left.PupilDiameter_MM = value; return true;
+            case 61: data.Eye.Right.PupilDiameter_MM = value; return true;
+            case 62:
+                data.Eye.Left.PupilDiameter_MM = value;
+                data.Eye.Right.PupilDiameter_MM = value;
+                return true;
+            case 63: data.Eye.Left.PupilDiameter_MM = DilationToMm(value); return true;
+            case 64: data.Eye.Right.PupilDiameter_MM = DilationToMm(value); return true;
+            case 65:
+            {
+                var mm = DilationToMm(value);
+                data.Eye.Left.PupilDiameter_MM = mm;
+                data.Eye.Right.PupilDiameter_MM = mm;
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Clears recorded link overrides without resetting the current expression values.</summary>
+    public void ClearLinkOverrides()
+    {
+        lock (_applyLock)
+        {
+            _linkMask = 0;
         }
     }
 
@@ -377,13 +408,22 @@ public class BabbleOsc
     {
         lock (_applyLock)
         {
-            foreach (var address in _linkAddresses.ToArray())
+            var mask = _linkMask;
+            if (mask == 0)
+                return;
+            _linkMask = 0;
+
+            bool eye = _eye;
+            bool expression = _expression;
+            if (!eye && !expression)
+                return;
+
+            while (mask != 0)
             {
-                if (address.Contains("Pupil") || address.Contains("Dilation"))
-                    continue;
-                Apply(address, address.EndsWith("EyeLid", StringComparison.Ordinal) ? 1f : 0f, fromLink: false);
+                int id = BitOperations.TrailingZeroCount(mask);
+                mask &= mask - 1;
+                TryApplyById(id, id is LeftEyeLidId or RightEyeLidId ? 1f : 0f, eye, expression);
             }
-            _linkAddresses.Clear();
         }
     }
 

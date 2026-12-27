@@ -1,6 +1,5 @@
 using Baballonia.Contracts;
 using Baballonia.Models;
-using MeaMod.DNS.Server;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
@@ -92,12 +91,18 @@ public class FirmwareService(ILogger<FirmwareService> logger, ICommandSenderFact
             process.StartInfo.RedirectStandardError = true;
             process.StartInfo.WindowStyle = ProcessWindowStyle.Hidden;
             process.Start();
-            await process.WaitForExitAsync();
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
+            await Task.WhenAll(process.WaitForExitAsync(), stdoutTask, stderrTask);
+            if (process.ExitCode != 0 && !string.IsNullOrWhiteSpace(stderrTask.Result))
+            {
+                logger.LogError("espflash failed (exit {ExitCode}): {Stderr}", process.ExitCode, stderrTask.Result);
+            }
             return process.ExitCode == 0;
         }
         catch (Exception ex)
         {
-            OnFirmwareUpdateError($"Firmware update failed: {ex.Message}");
+            OnFirmwareUpdateError?.Invoke($"Firmware update failed: {ex.Message}");
             return false;
         }
     }
@@ -106,7 +111,7 @@ public class FirmwareService(ILogger<FirmwareService> logger, ICommandSenderFact
     {
         var ports = FindAvailableSerialPorts();
         var goodPorts = new List<string>();
-        var tasks = new ConcurrentSet<Task>();
+        var tasks = new List<Task>(ports.Length);
 
         foreach (var port in ports)
         {
@@ -161,8 +166,6 @@ public class FirmwareService(ILogger<FirmwareService> logger, ICommandSenderFact
                 {
                     goodPorts.Add(port);
                 }
-
-                session.Dispose();
             }
             catch (TimeoutException)
             {

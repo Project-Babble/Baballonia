@@ -305,7 +305,7 @@
                 </Binding>
               </Viewbox.MaxHeight>
               <Grid>
-                <Image
+                <controls:CameraPreviewImage
                     HorizontalAlignment="Center"
                     IsHitTestVisible="True"
                     Source="{Binding LeftCamera.Bitmap}"
@@ -574,7 +574,7 @@
                 </Binding>
               </Viewbox.MaxHeight>
               <Grid>
-                <Image
+                <controls:CameraPreviewImage
                     HorizontalAlignment="Center"
                     IsHitTestVisible="True"
                     Source="{Binding RightCamera.Bitmap}"
@@ -839,7 +839,7 @@
               </Binding>
             </Viewbox.MaxHeight>
             <Grid>
-              <Image
+              <controls:CameraPreviewImage
                   HorizontalAlignment="Center"
                   IsHitTestVisible="True"
                   Source="{Binding FaceCamera.Bitmap}"
