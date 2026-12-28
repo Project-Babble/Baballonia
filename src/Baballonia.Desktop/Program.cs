@@ -30,30 +30,42 @@ sealed class Program
     public static int Main(string[] args)
     {
         // Give the mutex some time to think, check if another process with an identical mutex ID exists
-        if (!Mutex.WaitOne(TimeSpan.FromSeconds(2), false))
+        bool acquired;
+        try
+        {
+            acquired = Mutex.WaitOne(TimeSpan.FromSeconds(2), false);
+        }
+        catch (AbandonedMutexException)
+        {
+            // A previous instance terminated unexpectedly without releasing the mutex.
+            // WaitOne still grants ownership to this process when AbandonedMutexException is thrown.
+            acquired = true;
+        }
+
+        if (!acquired)
         {
             return 75; // Exit code for BSD's EX_TEMPFAIL, invite the user to try again later
         }
 
-        VelopackApp.Build().Run();
-
-        App.RegisterRequiredPlatformServices<
-            OverlayTrainerService,
-            DesktopDeviceEnumerator,
-            DesktopConnector
-        >();
-
-        App.RegisterPlatformSpecificServices(collection =>
-        {
-            collection.AddSingleton<IOverlayProgram, OverlayProgram>();
-            collection.AddSingleton<ITrainerService, TrainerService>();
-            collection.AddSingleton<EyeCaptureStepFactory>();
-            collection.AddSingleton<EyeCalibration>();
-            collection.AddSingleton<INativeVrcftService, NativeVrcftService>();
-        });
-
         try
         {
+            VelopackApp.Build().Run();
+
+            App.RegisterRequiredPlatformServices<
+                OverlayTrainerService,
+                DesktopDeviceEnumerator,
+                DesktopConnector
+            >();
+
+            App.RegisterPlatformSpecificServices(collection =>
+            {
+                collection.AddSingleton<IOverlayProgram, OverlayProgram>();
+                collection.AddSingleton<ITrainerService, TrainerService>();
+                collection.AddSingleton<EyeCaptureStepFactory>();
+                collection.AddSingleton<EyeCalibration>();
+                collection.AddSingleton<INativeVrcftService, NativeVrcftService>();
+            });
+
             GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
             var builder = BuildAvaloniaApp();
             return builder.StartWithClassicDesktopLifetime(args);

@@ -352,31 +352,37 @@ public sealed partial class NativeVrcftService(
         (_oscSendService as IDisposable)?.Dispose();
         _oscSendService = null;
 
-        // VRCFT keeps both avatar relevance and the last frame in statics. After a mode switch,
-        // one camera may be off, so its last gaze or expression must not survive the restart.
-        UnifiedTracking.Data = new UnifiedTrackingData();
-        ParameterSenderService.AllParametersRelevantStatic = false;
-        var noAvatar = new NullAvatarDef("None", "none");
-        foreach (var parameter in UnifiedTracking.AllParameters)
+        try
         {
-            parameter.ResetParam([], noAvatar);
+            // VRCFT keeps both avatar relevance and the last frame in statics. After a mode switch,
+            // one camera may be off, so its last gaze or expression must not survive the restart.
+            UnifiedTracking.Data = new UnifiedTrackingData();
+            ParameterSenderService.AllParametersRelevantStatic = false;
+            var noAvatar = new NullAvatarDef("None", "none");
+            foreach (var parameter in UnifiedTracking.AllParameters)
+            {
+                parameter.ResetParam([], noAvatar);
+            }
+
+            ParameterSenderService.Clear();
         }
-
-        ParameterSenderService.Clear();
-
-        if (_provider != null)
+        finally
         {
-            await _provider.DisposeAsync();
-            _provider = null;
+            if (_provider != null)
+            {
+                var provider = _provider;
+                _provider = null;
+                await provider.DisposeAsync();
+            }
+
+            OnUiThread(() =>
+            {
+                IsRunning = false;
+                Status = null;
+                AvatarParameters = [];
+                ExternalVrcftDetected = false;
+            });
         }
-
-        OnUiThread(() =>
-        {
-            IsRunning = false;
-            Status = null;
-            AvatarParameters = [];
-            ExternalVrcftDetected = false;
-        });
     }
 
     private void OnOscQueryPropertyChanged(object? sender, PropertyChangedEventArgs e)

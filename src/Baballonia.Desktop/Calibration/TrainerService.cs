@@ -19,9 +19,9 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
     private Task _completion = Task.CompletedTask;
     public event Action<TrainerProgressReportPacket>? OnProgress;
 
-    [GeneratedRegex(@"Batch\s+(\d+)/(\d+),\s+Loss:\s+([0-9.]+)")]
+    [GeneratedRegex(@"Batch\s+(\d+)/(\d+),\s+Loss:\s+([0-9.eE+-]+)")]
     private static partial Regex ParseBatchRegex();
-    TrainerProgressReportPacket? ParseBatch(string line)
+    internal TrainerProgressReportPacket? ParseBatch(string line)
     {
         if (!line.Contains("Batch", StringComparison.Ordinal))
             return null;
@@ -37,25 +37,42 @@ public partial class TrainerService(ILogger<TrainerService> logger) : ITrainerSe
 
         return new TrainerProgressReportPacket("Batch", currentBatch, totalBatches, loss);
     }
+    [GeneratedRegex(@"===\s*Epoch\s+(\d+)/(\d+)\s*===")]
+    private static partial Regex ParseEpochStartRegex();
     [GeneratedRegex(@"Epoch\s+(\d+)/(\d+)\s+completed\s+in\s+([\d.]+)s\.\s+Average\s+loss:\s+([\d.eE+-]+)")]
     private static partial Regex ParseEpochRegex();
-    TrainerProgressReportPacket? ParseEpoch(string line)
+    internal TrainerProgressReportPacket? ParseEpoch(string line)
     {
         if (!line.Contains("Epoch", StringComparison.Ordinal))
             return null;
 
         var match = ParseEpochRegex().Match(line);
-        if (!match.Success)
+        if (match.Success)
+        {
+            logger.LogDebug("{TrainerOutput}", line);
+
+            var currentEpoch = int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture);
+            var totalEpochs = int.Parse(match.Groups[2].ValueSpan, CultureInfo.InvariantCulture);
+            var loss = double.Parse(match.Groups[4].ValueSpan, CultureInfo.InvariantCulture);
+
+            return new TrainerProgressReportPacket("Epoch", currentEpoch, totalEpochs, loss);
+        }
+
+        // BabbleTrainer 1.5.2 prints "=== Epoch 1/1 ===" at startup and only emits the
+        // completed line at the very end; emit the header so the overlay shows the current epoch immediately.
+        var startMatch = ParseEpochStartRegex().Match(line);
+        if (!startMatch.Success)
             return null;
 
         logger.LogDebug("{TrainerOutput}", line);
 
-        var currentEpoch = int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture);
-        var totalEpochs = int.Parse(match.Groups[2].ValueSpan, CultureInfo.InvariantCulture);
-        var loss = double.Parse(match.Groups[3].ValueSpan, CultureInfo.InvariantCulture);
-
-        return new TrainerProgressReportPacket("Epoch", currentEpoch, totalEpochs, loss);
+        var startedEpoch = int.Parse(startMatch.Groups[1].ValueSpan, CultureInfo.InvariantCulture);
+        var startedTotalEpochs = int.Parse(startMatch.Groups[2].ValueSpan, CultureInfo.InvariantCulture);
+        return new TrainerProgressReportPacket("Epoch", startedEpoch, startedTotalEpochs, 0);
     }
+
+    internal TrainerProgressReportPacket? ParseProgressLine(string line) =>
+        ParseBatch(line) ?? ParseEpoch(line);
 
     private async Task ObserveAsync(Process process, CancellationToken ct)
     {

@@ -47,6 +47,9 @@ public class CalibrationService : ICalibrationService, IDisposable
     // Writers serialize under _updateGate. Publish complete bounds atomically to
     // readers on the OSC and UI threads, without hashing names for every sample.
     private readonly CalibrationParameter[] _expressionSettings = new CalibrationParameter[ParameterNames.Length];
+    // Minimum floors preserved by auto-calibration when starting from a manually tuned profile.
+    // ResetAutoCalibration() clears these back to each parameter's Min so fresh auto-cal can expand downward.
+    private readonly float[] _autoCalLowerFloors = new float[ParameterNames.Length];
 
     private readonly ILocalSettingsService _localSettingsService;
     private readonly ProcessingLoopService? _processingLoopService;
@@ -191,7 +194,8 @@ public class CalibrationService : ICalibrationService, IDisposable
                 if (!float.IsFinite(sample))
                     continue;
                 var current = Volatile.Read(ref _expressionSettings[i]);
-                if (!(sample >= current.Lower && sample <= current.Upper))
+                var effectiveLower = Math.Max(sample, Volatile.Read(ref _autoCalLowerFloors[i]));
+                if (!(effectiveLower >= current.Lower && sample <= current.Upper))
                     return true;
             }
         }
@@ -206,7 +210,8 @@ public class CalibrationService : ICalibrationService, IDisposable
                 if (!float.IsFinite(sample))
                     continue;
                 var current = Volatile.Read(ref _expressionSettings[parameter]);
-                if (!(sample >= current.Lower && sample <= current.Upper))
+                var effectiveLower = Math.Max(sample, Volatile.Read(ref _autoCalLowerFloors[parameter]));
+                if (!(effectiveLower >= current.Lower && sample <= current.Upper))
                     return true;
             }
         }
@@ -217,11 +222,17 @@ public class CalibrationService : ICalibrationService, IDisposable
     private bool ExpandRange(int index, float sample)
     {
         var current = _expressionSettings[index];
-        if (!float.IsFinite(sample) || (sample >= current.Lower && sample <= current.Upper))
+        if (!float.IsFinite(sample))
+            return false;
+
+        var floor = _autoCalLowerFloors[index];
+        var nextLower = Math.Min(Math.Max(sample, floor), current.Lower);
+        var nextUpper = Math.Max(sample, current.Upper);
+        if (nextLower == current.Lower && nextUpper == current.Upper)
             return false;
 
         Volatile.Write(ref _expressionSettings[index], new CalibrationParameter(
-            Math.Min(sample, current.Lower), Math.Max(sample, current.Upper), current.Min, current.Max));
+            nextLower, nextUpper, current.Min, current.Max));
         return true;
     }
 
@@ -247,8 +258,11 @@ public class CalibrationService : ICalibrationService, IDisposable
             if ((isUpper ? current.Upper : current.Lower) == value)
                 return;
 
-            Volatile.Write(ref _expressionSettings[index], new CalibrationParameter(
-                isUpper ? current.Lower : value, isUpper ? value : current.Upper, current.Min, current.Max));
+            var updated = new CalibrationParameter(
+                isUpper ? current.Lower : value, isUpper ? value : current.Upper, current.Min, current.Max);
+            Volatile.Write(ref _expressionSettings[index], updated);
+            if (!isUpper)
+                Volatile.Write(ref _autoCalLowerFloors[index], ComputeAutoCalLowerFloor(updated));
             _dirty = true;
         }
         FlushPendingSettings();
@@ -802,7 +816,19 @@ public class CalibrationService : ICalibrationService, IDisposable
                 ? new CalibrationParameter(found.Lower, found.Upper, found.Min, found.Max)
                 : CreateFactoryDefaultParameter(name);
             Volatile.Write(ref _expressionSettings[i], param);
+            Volatile.Write(ref _autoCalLowerFloors[i], ComputeAutoCalLowerFloor(param));
         }
+    }
+
+    private static float ComputeAutoCalLowerFloor(CalibrationParameter param)
+    {
+        // An unfinished auto-calibration seed [0.5, 0.5] must expand freely down to Min.
+        // Any other configured Lower bound (e.g. a user's manual rest deadzone in a profile)
+        // acts as a floor so auto-calibration cannot wipe it down to 0.
+        if (MathF.Abs(param.Lower - AutoCalSeed) < 1e-5f && MathF.Abs(param.Upper - AutoCalSeed) < 1e-5f)
+            return param.Min;
+
+        return Math.Clamp(param.Lower, param.Min, param.Max);
     }
 
     private Dictionary<string, CalibrationParameter> SnapshotCurrentSettingsLocked()
@@ -967,8 +993,11 @@ public class CalibrationService : ICalibrationService, IDisposable
             for (int i = 0; i < _expressionSettings.Length; i++)
             {
                 var current = _expressionSettings[i];
-                Volatile.Write(ref _expressionSettings[i], new CalibrationParameter(
-                    lower ? current.Min : current.Lower, upper ? current.Max : current.Upper, current.Min, current.Max));
+                var updated = new CalibrationParameter(
+                    lower ? current.Min : current.Lower, upper ? current.Max : current.Upper, current.Min, current.Max);
+                Volatile.Write(ref _expressionSettings[i], updated);
+                if (lower)
+                    Volatile.Write(ref _autoCalLowerFloors[i], current.Min);
             }
             _dirty = true;
         }
@@ -995,6 +1024,7 @@ public class CalibrationService : ICalibrationService, IDisposable
     {
         var current = _expressionSettings[index];
         Volatile.Write(ref _expressionSettings[index], new CalibrationParameter(AutoCalSeed, AutoCalSeed, current.Min, current.Max));
+        Volatile.Write(ref _autoCalLowerFloors[index], current.Min);
     }
 
     public void Dispose()

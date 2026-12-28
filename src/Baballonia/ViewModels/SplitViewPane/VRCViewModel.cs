@@ -26,7 +26,7 @@ public partial class VrcViewModel : ViewModelBase
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsOtherAppsSelected), nameof(IsBundledVrcftSelected), nameof(IsVrchatNativeSelected))]
-    private OutputModeOption _selectedOutputMode;
+    private OutputModeOption? _selectedOutputMode;
 
     // Mirrors the bundled VRCFaceTracking output mode, saved alongside it by OutputModeSettings
     [ObservableProperty]
@@ -34,9 +34,9 @@ public partial class VrcViewModel : ViewModelBase
 
     public List<OutputModeOption> OutputModes { get; }
 
-    public bool IsOtherAppsSelected => SelectedOutputMode.Mode == OutputMode.OtherApps;
-    public bool IsBundledVrcftSelected => SelectedOutputMode.Mode == OutputMode.BundledVrcft;
-    public bool IsVrchatNativeSelected => SelectedOutputMode.Mode == OutputMode.VrchatNative;
+    public bool IsOtherAppsSelected => SelectedOutputMode?.Mode == OutputMode.OtherApps;
+    public bool IsBundledVrcftSelected => SelectedOutputMode?.Mode == OutputMode.BundledVrcft;
+    public bool IsVrchatNativeSelected => SelectedOutputMode?.Mode == OutputMode.VrchatNative;
 
     public INativeVrcftService NativeVrcft { get; }
 
@@ -94,8 +94,9 @@ public partial class VrcViewModel : ViewModelBase
         };
     }
 
-    partial void OnSelectedOutputModeChanged(OutputModeOption value)
+    partial void OnSelectedOutputModeChanged(OutputModeOption? value)
     {
+        if (value is null) return;
         OutputModeSettings.Save(_localSettingsService, value.Mode);
         UseNativeVrcft = value.Mode == OutputMode.BundledVrcft;
     }
@@ -103,9 +104,15 @@ public partial class VrcViewModel : ViewModelBase
     partial void OnUseNativeVrcftChanged(bool value)
     {
         if (value && !IsBundledVrcftSelected)
-            SelectedOutputMode = OutputModes.First(o => o.Mode == OutputMode.BundledVrcft);
+        {
+            if (OutputModes.FirstOrDefault(o => o.Mode == OutputMode.BundledVrcft) is { } bundled)
+                SelectedOutputMode = bundled;
+        }
         else if (!value && IsBundledVrcftSelected)
-            SelectedOutputMode = OutputModes.First(o => o.Mode == OutputMode.OtherApps);
+        {
+            if (OutputModes.FirstOrDefault(o => o.Mode == OutputMode.OtherApps) is { } other)
+                SelectedOutputMode = other;
+        }
     }
 
     [RelayCommand]

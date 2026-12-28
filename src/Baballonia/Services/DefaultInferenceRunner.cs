@@ -26,7 +26,7 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
     private string[] _outputNames = [];
     private OrtValue[] _inputs = [];
     private OrtValue[] _outputs = [];
-    private bool _extendedEyeOutput;
+    private int[]? _eyeOutputIndices;
 
     /// <summary>
     /// Loads/reloads the ONNX model and setups the environment
@@ -127,21 +127,21 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
 
             // Pay first-run kernel and buffer setup costs on the model loader thread.
             // A failed warm-up must leave the current session usable during a reload.
-            var extendedEyeOutput = false;
+            int[]? eyeOutputIndices = null;
             if (ioBinding != null)
             {
                 session.RunWithBinding(runOptions, ioBinding);
-                if (isEyeModel) extendedEyeOutput = ValidateEyeOutput(session, output!);
+                if (isEyeModel) eyeOutputIndices = ValidateEyeOutput(session, output!);
             }
             else if (output != null)
             {
                 session.Run(runOptions, inputNames, inputs, outputNames, outputs);
-                if (isEyeModel) extendedEyeOutput = ValidateEyeOutput(session, output);
+                if (isEyeModel) eyeOutputIndices = ValidateEyeOutput(session, output);
             }
             else
             {
                 using var results = session.Run(runOptions, inputNames, inputs, outputNames);
-                if (isEyeModel) extendedEyeOutput = ValidateEyeOutput(session, results[0]);
+                if (isEyeModel) eyeOutputIndices = ValidateEyeOutput(session, results[0]);
             }
 
             Dispose();
@@ -152,7 +152,7 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
             _outputNames = outputNames;
             _inputs = inputs;
             _outputs = outputs;
-            _extendedEyeOutput = extendedEyeOutput;
+            _eyeOutputIndices = eyeOutputIndices;
             InputTensor = tensor;
             InputSize = new Size(dimensions[3], dimensions[2]);
             OutputSize = 0;
@@ -171,27 +171,48 @@ public class DefaultInferenceRunner(ILoggerFactory loggerFactory) : IInferenceRu
         _logger.LogInformation("Initialized {ModelPath} with {Provider}", modelPath, provider);
     }
 
-    private static bool ValidateEyeOutput(InferenceSession session, OrtValue output)
+    private static readonly string[] RequiredEyeBlendshapes =
+    [
+        "rightEyeY", "rightEyeX", "rightEyeLid",
+        "leftEyeY", "leftEyeX", "leftEyeLid"
+    ];
+
+    private static int[]? ValidateEyeOutput(InferenceSession session, OrtValue output)
     {
         var values = output.GetTensorDataAsSpan<float>();
-        if (values.Length == Utils.EyeRawExpressions) return false;
-        // BabbleTrainer 1.5.2 exports six values per eye. Only the first
-        // three in each group belong to the stable gaze and lid pipeline.
-        if (values.Length == 12 &&
-            session.ModelMetadata.CustomMetadataMap.TryGetValue("blendshape_names", out var names) &&
-            JsonSerializer.Deserialize<string[]>(names) is
-                ["rightEyeY", "rightEyeX", "rightEyeLid", "rightEyeWiden", "rightEyeSquint", "rightEyeBrow",
-                 "leftEyeY", "leftEyeX", "leftEyeLid", "leftEyeWiden", "leftEyeSquint", "leftEyeBrow"])
-            return true;
+        if (values.Length == Utils.EyeRawExpressions) return null;
+
+        // BabbleTrainer 1.5.2+ exports 12 (or 15 with consensus heads) named eye channels.
+        // Resolve the 6 stable gaze and lid channels by name from blendshape_names metadata.
+        if (values.Length > Utils.EyeRawExpressions &&
+            session.ModelMetadata.CustomMetadataMap.TryGetValue("blendshape_names", out var namesJson) &&
+            JsonSerializer.Deserialize<string[]>(namesJson) is { } names &&
+            names.Length == values.Length)
+        {
+            var indices = new int[RequiredEyeBlendshapes.Length];
+            for (int i = 0; i < RequiredEyeBlendshapes.Length; i++)
+            {
+                var idx = Array.IndexOf(names, RequiredEyeBlendshapes[i]);
+                if (idx < 0)
+                    throw new InvalidDataException("Unrecognized eye model output layout.");
+                indices[i] = idx;
+            }
+            return indices;
+        }
         throw new InvalidDataException("Unrecognized eye model output layout.");
     }
 
     private float[] ReadOutput(OrtValue output)
     {
         var values = output.GetTensorDataAsSpan<float>();
-        return _extendedEyeOutput
-            ? [values[0], values[1], values[2], values[6], values[7], values[8]]
-            : values.ToArray();
+        if (_eyeOutputIndices is { } indices)
+        {
+            var result = new float[indices.Length];
+            for (int i = 0; i < indices.Length; i++)
+                result[i] = values[indices[i]];
+            return result;
+        }
+        return values.ToArray();
     }
 
     /// <summary>

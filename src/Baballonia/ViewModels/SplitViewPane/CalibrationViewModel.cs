@@ -492,12 +492,18 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
             var latest = _calibrationService.Profiles;
             var active = _calibrationService.ActiveProfile;
 
-            Profiles.Clear();
-            foreach (var profile in latest)
-                Profiles.Add(profile);
+            // Update the ObservableCollection in place instead of calling Clear().
+            // Clearing while Avalonia's ComboBox is committing a selection blanks its
+            // SelectionBoxItem, and re-assigning an equal record suppresses PropertyChanged.
+            SyncCollectionInPlace(Profiles, latest);
 
-            SelectedProfile = Profiles.FirstOrDefault(p => string.Equals(p.Id, active.Id, StringComparison.Ordinal))
+            var target = Profiles.FirstOrDefault(p => string.Equals(p.Id, active.Id, StringComparison.Ordinal))
                 ?? Profiles.FirstOrDefault();
+
+            if (!Equals(SelectedProfile, target))
+                SelectedProfile = target;
+            else
+                OnPropertyChanged(nameof(SelectedProfile));
         }
         finally
         {
@@ -511,40 +517,61 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
         _syncingEyeModelSelection = true;
         try
         {
-            var options = EyePipelineManager.GetAvailableEyeModels();
+            var options = EyePipelineManager.GetAvailableEyeModels().ToList();
             var desiredPath = _calibrationService.ActiveProfile.EyeModelPath;
             if (string.IsNullOrWhiteSpace(desiredPath))
                 desiredPath = _settingsService.ReadSetting<string>("EyeHome_EyeModel", EyePipelineManager.DefaultEyeModelName);
 
-            AvailableEyeModels.Clear();
-            foreach (var option in options)
-                AvailableEyeModels.Add(option);
-
             EyeModelOption? match = null;
             if (EyePipelineManager.IsDefaultModelPath(desiredPath))
             {
-                match = AvailableEyeModels.FirstOrDefault(m => m.IsDefault);
+                match = options.FirstOrDefault(m => m.IsDefault);
             }
             else if (!string.IsNullOrWhiteSpace(desiredPath))
             {
                 var fileName = Path.GetFileName(desiredPath);
-                match = AvailableEyeModels.FirstOrDefault(m =>
+                match = options.FirstOrDefault(m =>
                     string.Equals(m.Path, desiredPath, StringComparison.OrdinalIgnoreCase) ||
                     (!m.IsDefault && string.Equals(Path.GetFileName(m.Path), fileName, StringComparison.OrdinalIgnoreCase)));
 
                 if (match == null && File.Exists(desiredPath))
                 {
                     match = new EyeModelOption(fileName, desiredPath, false);
-                    AvailableEyeModels.Add(match);
+                    options.Add(match);
                 }
             }
 
-            SelectedEyeModel = match ?? AvailableEyeModels.FirstOrDefault();
+            SyncCollectionInPlace(AvailableEyeModels, options);
+
+            var target = match ?? AvailableEyeModels.FirstOrDefault();
+            if (!Equals(SelectedEyeModel, target))
+                SelectedEyeModel = target;
+            else
+                OnPropertyChanged(nameof(SelectedEyeModel));
         }
         finally
         {
             _syncingEyeModelSelection = false;
         }
+    }
+
+    private static void SyncCollectionInPlace<T>(ObservableCollection<T> target, IReadOnlyList<T> desired)
+    {
+        for (int i = 0; i < desired.Count; i++)
+        {
+            if (i < target.Count)
+            {
+                if (!EqualityComparer<T>.Default.Equals(target[i], desired[i]))
+                    target[i] = desired[i];
+            }
+            else
+            {
+                target.Add(desired[i]);
+            }
+        }
+
+        while (target.Count > desired.Count)
+            target.RemoveAt(target.Count - 1);
     }
 
     private void OnProfilesChanged()
