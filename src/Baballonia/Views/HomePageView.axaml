@@ -416,6 +416,34 @@
                         Ticks="0.5,1,2"
                         Value="{Binding LeftCamera.Gamma, Mode=TwoWay}" />
                   </StackPanel>
+
+                  <!-- Contrast -->
+                  <StackPanel>
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                      <TextBlock
+                          Grid.Column="0"
+                          FontSize="14"
+                          FontWeight="Medium"
+                          Text="{x:Static assets:Resources.Home_Cameras_Contrast_Header}"
+                          VerticalAlignment="Center" />
+                      <NumericUpDown
+                          Grid.Column="1"
+                          Minimum="0.5"
+                          Maximum="2"
+                          Value="{Binding LeftCamera.Contrast, Mode=TwoWay}"
+                          FormatString="0.00"
+                          Increment="0.05" />
+                    </Grid>
+                    <TextBlock
+                        FontSize="12"
+                        Text="{x:Static assets:Resources.Home_Cameras_Contrast_Description}" />
+                    <Slider
+                        Minimum="0.5"
+                        Maximum="2"
+                        TickPlacement="BottomRight"
+                        Ticks="0.5,1,2"
+                        Value="{Binding LeftCamera.Contrast, Mode=TwoWay}" />
+                  </StackPanel>
                 </StackPanel>
               </Border>
             </Expander>
@@ -685,6 +713,34 @@
                         Ticks="0.5,1,2"
                         Value="{Binding RightCamera.Gamma, Mode=TwoWay}" />
                   </StackPanel>
+
+                  <!-- Contrast -->
+                  <StackPanel>
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                      <TextBlock
+                          Grid.Column="0"
+                          FontSize="14"
+                          FontWeight="Medium"
+                          Text="{x:Static assets:Resources.Home_Cameras_Contrast_Header}"
+                          VerticalAlignment="Center" />
+                      <NumericUpDown
+                          Grid.Column="1"
+                          Minimum="0.5"
+                          Maximum="2"
+                          Value="{Binding RightCamera.Contrast, Mode=TwoWay}"
+                          FormatString="0.00"
+                          Increment="0.05" />
+                    </Grid>
+                    <TextBlock
+                        FontSize="12"
+                        Text="{x:Static assets:Resources.Home_Cameras_Contrast_Description}" />
+                    <Slider
+                        Minimum="0.5"
+                        Maximum="2"
+                        TickPlacement="BottomRight"
+                        Ticks="0.5,1,2"
+                        Value="{Binding RightCamera.Contrast, Mode=TwoWay}" />
+                  </StackPanel>
                 </StackPanel>
               </Border>
             </Expander>
@@ -950,6 +1006,34 @@
                       TickPlacement="BottomRight"
                       Ticks="0.5,1,2"
                       Value="{Binding FaceCamera.Gamma, Mode=TwoWay}" />
+                </StackPanel>
+
+                <!-- Contrast -->
+                <StackPanel>
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBlock
+                        Grid.Column="0"
+                        FontSize="14"
+                        FontWeight="Medium"
+                        Text="{x:Static assets:Resources.Home_Cameras_Contrast_Header}"
+                        VerticalAlignment="Center" />
+                    <NumericUpDown
+                        Grid.Column="1"
+                        Minimum="0.5"
+                        Maximum="2"
+                        Value="{Binding FaceCamera.Contrast, Mode=TwoWay}"
+                        FormatString="0.00"
+                        Increment="0.05" />
+                  </Grid>
+                  <TextBlock
+                      FontSize="12"
+                      Text="{x:Static assets:Resources.Home_Cameras_Contrast_Description}" />
+                  <Slider
+                      Minimum="0.5"
+                      Maximum="2"
+                      TickPlacement="BottomRight"
+                      Ticks="0.5,1,2"
+                      Value="{Binding FaceCamera.Contrast, Mode=TwoWay}" />
                 </StackPanel>
               </StackPanel>
             </Border>

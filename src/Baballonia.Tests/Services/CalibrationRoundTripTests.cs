@@ -151,4 +151,77 @@ public sealed class CalibrationRoundTripTests
             await sender.StopAsync(CancellationToken.None);
         }
     }
+
+    private sealed class TongueRestFace() : FaceProcessingPipeline(new FacePipelineEventBus())
+    {
+        public float[] Next = new float[ParameterSenderService.FaceExpressionMap.Count];
+        public override float[] RunUpdate() => (float[])Next.Clone();
+    }
+
+    [TestMethod]
+    public async Task AutoCalibrationGatesDirectionalTongueOutputAtRestEvenAfterExpansion()
+    {
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var target = new Mock<IOscTarget>().SetupAllProperties().Object;
+        target.DestinationAddress = IPAddress.Loopback.ToString();
+        target.OutPort = ((IPEndPoint)receiver.Client.LocalEndPoint!).Port;
+        var logger = NullLogger<OscSendService>.Instance;
+        using var module = new VrcftModuleSendService(logger, target);
+        using var dfr = new DfrSendService(logger, target);
+        using var vrchat = new VrchatSendService(logger, target);
+        var native = new Mock<INativeVrcftService>();
+        var settings = new Mock<ILocalSettingsService>();
+        using var calibration = new CalibrationService(settings.Object);
+        calibration.ResetAutoCalibration();
+        calibration.AutoCalibrationEnabled = true;
+
+        var faceCount = ParameterSenderService.FaceExpressionMap.Count;
+        var tongueOutIdx = CalibrationService.TongueOutFaceIndex;
+        var tongueUpIdx = tongueOutIdx + 1;
+
+        // First expand TongueOut and TongueUp via an active tongue-out sample.
+        var active = new float[faceCount];
+        active[tongueOutIdx] = 0.90f;
+        active[tongueUpIdx] = 0.05f;
+        calibration.UpdateAutoCalibration(new(active, null));
+        active[tongueUpIdx] = 0.85f;
+        calibration.UpdateAutoCalibration(new(active, null));
+
+        // Now return to rest (TongueOut = 0.0005, residual TongueUp = 0.30).
+        using var eyeSignal = new AutoResetEvent(false);
+        using var faceSignal = new AutoResetEvent(false);
+        using var eyes = new Eyes { VideoSource = Source(eyeSignal) };
+        using var face = new TongueRestFace { VideoSource = Source(faceSignal) };
+        face.Next[tongueOutIdx] = 0.0005f;
+        face.Next[tongueUpIdx] = 0.30f;
+
+        using var loop = new ProcessingLoopService(NullLogger<ProcessingLoopService>.Instance,
+            eyes, face, new FacePipelineEventBus(), new EyePipelineEventBus(), null!, null!);
+        using var sender = new ParameterSenderService(module, dfr, vrchat, native.Object,
+            settings.Object, calibration, loop, NullLogger<ParameterSenderService>.Instance);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await sender.StartAsync(timeout.Token);
+        try
+        {
+            faceSignal.Set();
+            float? receivedTongueOut = null;
+            float? receivedTongueUp = null;
+            for (int i = 0; i < faceCount; i++)
+            {
+                var buf = (await receiver.ReceiveAsync(timeout.Token)).Buffer;
+                var msg = OscMessage.Read(buf, 0, buf.Length);
+                if (msg.Address == "/tongueOut") receivedTongueOut = (float)msg[0];
+                if (msg.Address == "/tongueUp") receivedTongueUp = (float)msg[0];
+            }
+
+            Assert.IsNotNull(receivedTongueOut);
+            Assert.IsNotNull(receivedTongueUp);
+            Assert.AreEqual(0f, receivedTongueOut.Value, 1e-5f);
+            Assert.AreEqual(0f, receivedTongueUp.Value, 1e-5f);
+        }
+        finally
+        {
+            await sender.StopAsync(CancellationToken.None);
+        }
+    }
 }

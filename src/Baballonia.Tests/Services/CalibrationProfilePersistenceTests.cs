@@ -303,4 +303,56 @@ public sealed class CalibrationProfilePersistenceTests
             folder.Delete(recursive: true);
         }
     }
+
+    [TestMethod]
+    public void EnablingAndResettingAutoCalibrationPreservesManualProfileAndGenericDefault()
+    {
+        var folder = Directory.CreateTempSubdirectory();
+        var profilesDir = Path.Combine(folder.FullName, "Profiles");
+        try
+        {
+            using var settings = CreateSettings(folder.FullName);
+            using var calibration = new CalibrationService(settings, profilesDirectory: profilesDir);
+
+            var manual = calibration.CreateProfile("My Tuned Profile");
+            calibration.SetExpression("JawOpenLower", 0.22f);
+            calibration.SetExpression("JawOpenUpper", 0.78f);
+            calibration.SetActiveProfileEyeModel(@"C:\Models\custom_eye.onnx");
+
+            // Turning on Auto-Cal (ResetAutoCalibration + AutoCalibrationEnabled = true) must fork
+            // a dedicated Auto-Cal working profile instead of overwriting the manual profile.
+            calibration.ResetAutoCalibration();
+            calibration.AutoCalibrationEnabled = true;
+
+            Assert.AreNotEqual(manual.Id, calibration.ActiveProfile.Id);
+            Assert.IsTrue(calibration.ActiveProfile.IsAutoCalibration);
+            Assert.AreEqual("My Tuned Profile (Auto-Cal)", calibration.ActiveProfile.Name);
+            Assert.AreEqual(@"C:\Models\custom_eye.onnx", calibration.ActiveProfile.EyeModelPath);
+
+            calibration.UpdateAutoCalibration(new([0.05f, 0.95f], null));
+            calibration.AutoCalibrationEnabled = false;
+
+            // Switching back to the manual profile restores its untouched bounds.
+            calibration.SelectProfile(manual.Id);
+            Assert.AreEqual(0.22f, calibration.GetExpressionSetting("JawOpenLower"), 1e-6f);
+            Assert.AreEqual(0.78f, calibration.GetExpressionSetting("JawOpenUpper"), 1e-6f);
+
+            // Re-enabling Auto-Cal from the same manual profile reuses its existing Auto-Cal working profile.
+            var countBefore = calibration.Profiles.Count;
+            calibration.ResetAutoCalibration();
+            calibration.AutoCalibrationEnabled = true;
+            Assert.AreEqual(countBefore, calibration.Profiles.Count);
+            Assert.AreEqual("My Tuned Profile (Auto-Cal)", calibration.ActiveProfile.Name);
+
+            // Generic Default remains clean at factory [0, 1].
+            calibration.AutoCalibrationEnabled = false;
+            calibration.SelectProfile(CalibrationProfile.GenericDefaultId);
+            Assert.AreEqual(0f, calibration.GetExpressionSetting("JawOpenLower"), 1e-6f);
+            Assert.AreEqual(1f, calibration.GetExpressionSetting("JawOpenUpper"), 1e-6f);
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
 }

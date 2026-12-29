@@ -31,8 +31,8 @@ public class VrcFaceTrackingPayload
         { "JawForward", [39] },
         { "JawLeft", [38] },
         { "JawRight", [37] },
-        { "NoseSneerLeft", [63] },
-        { "NoseSneerRight", [62] },
+        { "NoseSneerLeft", [63, 61] }, // NoseSneerLeft, MouthUpperDeepenLeft
+        { "NoseSneerRight", [62, 60] }, // NoseSneerRight, MouthUpperDeepenRight
         { "MouthFunnel", [50, 51, 52, 53] }, // LipFunnel Upper/Lower Right/Left
         { "MouthPucker", [54, 55, 56, 57] }, // LipPucker Upper/Lower Right/Left
         { "MouthLeft", [67, 69] }, // MouthUpperLeft, MouthLowerLeft
@@ -40,10 +40,10 @@ public class VrcFaceTrackingPayload
         { "MouthRollUpper", [44, 45] }, // LipSuckUpper Right/Left
         { "MouthRollLower", [46, 47] }, // LipSuckLower Right/Left
         { "MouthShrugUpper", [80] }, // MouthRaiserUpper
-        { "MouthShrugLower", [81] }, // MouthRaiserLower
+        { "MouthShrugLower", [81, 42] }, // MouthRaiserLower, JawMandibleRaise
         { "MouthClose", [43] }, // MouthClosed
-        { "MouthSmileLeft", [71] }, // MouthCornerPullLeft
-        { "MouthSmileRight", [70] }, // MouthCornerPullRight
+        { "MouthSmileLeft", [71, 73] }, // MouthCornerPullLeft, MouthCornerSlantLeft
+        { "MouthSmileRight", [70, 72] }, // MouthCornerPullRight, MouthCornerSlantRight
         { "MouthFrownLeft", [75] },
         { "MouthFrownRight", [74] },
         { "MouthDimpleLeft", [79] },
@@ -68,6 +68,21 @@ public class VrcFaceTrackingPayload
         { "TongueFlat", [95] },
         { "TongueTwistLeft", [97] },
         { "TongueTwistRight", [96] },
+    };
+
+    // Eye expression names (widen/squint/brow) -> VRChat tracking key indices.
+    // Mirrors VRCFaceTracking.Baballonia and NativeVrcftService derived brow/eye mappings.
+    private static readonly Dictionary<string, int[]> EyeExpressionKeys = new()
+    {
+        { "LeftEyeSquint", [15] }, // EyeSquintLeft
+        { "RightEyeSquint", [14] }, // EyeSquintRight
+        { "CombinedEyeSquint", [14, 15] }, // EyeSquintRight, EyeSquintLeft
+        { "LeftEyeWiden", [17, 23, 25] }, // EyeWideLeft, BrowInnerUpLeft, BrowOuterUpLeft
+        { "RightEyeWiden", [16, 22, 24] }, // EyeWideRight, BrowInnerUpRight, BrowOuterUpRight
+        { "CombinedEyeWiden", [16, 17, 22, 23, 24, 25] }, // EyeWide*, BrowInnerUp*, BrowOuterUp*
+        { "LeftEyeBrow", [19, 21] }, // BrowPinchLeft, BrowLowererLeft
+        { "RightEyeBrow", [18, 20] }, // BrowPinchRight, BrowLowererRight
+        { "CombinedEyeBrow", [18, 19, 20, 21] }, // BrowPinch*, BrowLowerer*
     };
 
     private static readonly int[][] FaceKeysByIndex = BuildFaceKeysByIndex();
@@ -106,15 +121,24 @@ public class VrcFaceTrackingPayload
         _keys[9] = 1f - leftOpenness; // EyeClosedLeft
     }
 
-    public void ClearEyes() => Array.Clear(_keys, 0, 10);
-
-    public void SetFace(string name, float value)
+    public void SetEyeExpression(string name, float value)
     {
-        if (!FaceKeys.TryGetValue(name, out var keys))
+        if (!EyeExpressionKeys.TryGetValue(name, out var keys))
             return;
 
         foreach (var key in keys)
             _keys[key] = value;
+    }
+
+    public void ClearEyes() => Array.Clear(_keys, 0, 26);
+
+    public void SetFace(string name, float value)
+    {
+        if (FaceKeys.TryGetValue(name, out var keys) || EyeExpressionKeys.TryGetValue(name, out keys))
+        {
+            foreach (var key in keys)
+                _keys[key] = value;
+        }
     }
 
     internal void SetFace(int index, float value)

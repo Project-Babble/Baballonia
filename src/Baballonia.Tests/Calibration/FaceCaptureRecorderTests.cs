@@ -281,4 +281,46 @@ public class FaceCaptureRecorderTests
             File.Delete(path);
         }
     }
+
+    [TestMethod]
+    public async Task RateLimitCapsHighFpsBurstsWithinAStepButCapturesFirstFrameOfNextStepImmediately()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            var bus = new FacePipelineEventBus();
+            await using var recorder = new FaceCaptureRecorder(FaceCaptureSource.FaceCamera, path,
+                bus, new EyePipelineEventBus(), TimeSpan.FromMilliseconds(200));
+            recorder.Start();
+
+            var hold = new FaceCaptureLabel(1, FaceCapturePhase.Hold, null, false);
+            var relax = hold with { Phase = FaceCapturePhase.Relax };
+            recorder.SetLabel(hold);
+
+            using var raw = new Mat(16, 16, MatType.CV_8UC1, Scalar.All(80));
+            using var transformed = new Mat(16, 16, MatType.CV_8UC1, Scalar.All(160));
+            for (int i = 0; i < 15; i++)
+            {
+                bus.Publish(new FacePipelineEvents.NewFrameEvent(raw));
+                bus.Publish(new FacePipelineEvents.NewTransformedFrameEvent(transformed));
+            }
+
+            // Only the first frame in the rapid burst should be accepted within the 200ms window.
+            Assert.AreEqual(1, recorder.FrameCount);
+            Assert.IsTrue(recorder.DroppedFrames >= 14);
+
+            // Switching to the next phase resets the cadence gate so the first frame is captured immediately.
+            recorder.SetLabel(relax);
+            bus.Publish(new FacePipelineEvents.NewFrameEvent(raw));
+            bus.Publish(new FacePipelineEvents.NewTransformedFrameEvent(transformed));
+            Assert.AreEqual(2, recorder.FrameCount);
+
+            await recorder.StopAsync();
+            Assert.AreEqual(2, CaptureBin.IO.CaptureBin.ReadAll(path).Count);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }

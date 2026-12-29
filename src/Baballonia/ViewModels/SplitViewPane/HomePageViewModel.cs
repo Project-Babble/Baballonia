@@ -53,6 +53,7 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
         [ObservableProperty] private bool _flipVertically = false;
         [ObservableProperty] private float _rotation = 0f;
         [ObservableProperty] private float _gamma = 1f;
+        [ObservableProperty] private float _contrast = 1f;
         [ObservableProperty] private bool _isCropMode = false;
         [ObservableProperty] private bool _isCameraRunning = false;
         [ObservableProperty] private string _selectedCaptureMethod = "";
@@ -96,6 +97,9 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             FlipVertically = camSettings.UseVerticalFlip;
             Rotation = camSettings.RotationRadians;
             Gamma = camSettings.Gamma;
+            Contrast = camSettings.Contrast > 0f && float.IsFinite(camSettings.Contrast)
+                ? camSettings.Contrast
+                : 1f;
 
             CropManager.SetCropZone(camSettings.Roi);
             OverlayRectangle = CropManager.CropZone.GetRect();
@@ -292,7 +296,8 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
                 Gamma,
                 false,
                 FlipHorizontally,
-                FlipVertically
+                FlipVertically,
+                Contrast
             );
             _localSettingsService.SaveSetting(Name, CameraSettings);
             ImportantSettingsProperty = !ImportantSettingsProperty;
@@ -305,6 +310,18 @@ public partial class HomePageViewModel : ViewModelBase, IDisposable
             if (snapped != value)
             {
                 Gamma = snapped;
+                return;
+            }
+            Save();
+        }
+
+        partial void OnContrastChanged(float value)
+        {
+            var clamped = float.IsFinite(value) ? Math.Clamp(value, 0.5f, 2f) : 1f;
+            var snapped = Math.Abs(clamped - 1f) > 0.05f ? clamped : 1f;
+            if (snapped != value)
+            {
+                Contrast = snapped;
                 return;
             }
             Save();

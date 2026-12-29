@@ -1250,6 +1250,24 @@ namespace Baballonia.Assets {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to Adjust the contrast.
+        /// </summary>
+        public static string Home_Cameras_Contrast_Description {
+            get {
+                return ResourceManager.GetString("Home_Cameras_Contrast_Description", resourceCulture);
+            }
+        }
+        
+        /// <summary>
+        ///   Looks up a localized string similar to Image Contrast.
+        /// </summary>
+        public static string Home_Cameras_Contrast_Header {
+            get {
+                return ResourceManager.GetString("Home_Cameras_Contrast_Header", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to Cropping.
         /// </summary>
         public static string Home_Cameras_Cropping_Mode {

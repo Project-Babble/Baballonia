@@ -15,9 +15,15 @@ namespace Baballonia.Services;
 public class CalibrationService : ICalibrationService, IDisposable
 {
     private const float AutoCalSeed = 0.5f;
+    // Directional tongue channels carry resting residual output while the tongue is inside the mouth.
+    // Seeding tongue channels with a higher initial upper bound prevents 2x noise amplification before
+    // the user sticks their tongue out, while still letting active poses expand above 0.80.
+    private const float TongueAutoCalUpperSeed = 0.80f;
+    internal const float TongueAutoCalActiveThreshold = 0.25f;
     private const string ProfilesFileName = "profiles.json";
     private const string ActiveProfileSettingKey = "Calibration_ActiveProfileId";
     private const string MigratedProfileName = "My Calibration";
+    private const string DefaultAutoCalProfileName = "Auto-Calibration";
 
     private static readonly CalibrationParameter DefaultParameter = new();
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -37,6 +43,9 @@ public class CalibrationService : ICalibrationService, IDisposable
 
     private static readonly FrozenDictionary<string, int> ParameterIndices = ParameterNames.Index()
         .ToFrozenDictionary(pair => pair.Item, pair => pair.Index, StringComparer.Ordinal);
+
+    internal static readonly int TongueOutFaceIndex = ParameterIndices["TongueOut"];
+    internal static readonly int TongueDirectionalStartFaceIndex = TongueOutFaceIndex + 1;
 
     private static readonly (int Parameter, int Sample)[] EyeLidExpressions =
     [
@@ -68,16 +77,39 @@ public class CalibrationService : ICalibrationService, IDisposable
         get => _autoCalibrationEnabled;
         set
         {
+            CalibrationProfilesDocument? docSnapshot = null;
+            Dictionary<string, CalibrationParameter>? paramSnapshot = null;
+            bool profilesChanged = false;
+            bool activeChanged = false;
+
             lock (_updateGate)
             {
                 if (_disposed || _autoCalibrationEnabled == value)
                     return;
 
+                if (value && !_activeProfile.IsAutoCalibration)
+                {
+                    if (SwitchToAutoCalibrationProfileLocked(copyCurrentBounds: true, out var created))
+                    {
+                        profilesChanged = created;
+                        activeChanged = true;
+                        paramSnapshot = SnapshotCurrentSettingsLocked();
+                        docSnapshot = SnapshotDocumentLocked();
+                    }
+                }
+
                 _autoCalibrationEnabled = value;
             }
 
-            if (!value)
+            if (activeChanged && paramSnapshot != null)
+                PersistAll(docSnapshot, paramSnapshot, saveActiveProfileId: true);
+            else if (!value)
                 FlushPendingSettings();
+
+            if (profilesChanged)
+                ProfilesChanged?.Invoke();
+            if (activeChanged)
+                ActiveProfileChanged?.Invoke();
             AutoCalibrationEnabledChanged?.Invoke(value);
         }
     }
@@ -162,8 +194,13 @@ public class CalibrationService : ICalibrationService, IDisposable
             if (expressions.FaceExpression is { } face)
             {
                 var count = Math.Min(FaceExpressionNames.Length, face.Length);
+                var tongueActive = IsTongueActive(face);
                 for (int i = 0; i < count; i++)
+                {
+                    if (i >= TongueDirectionalStartFaceIndex && !tongueActive)
+                        continue;
                     changed |= ExpandRange(i, face[i]);
+                }
             }
 
             if (expressions.EyeExpression is { } eye)
@@ -188,8 +225,11 @@ public class CalibrationService : ICalibrationService, IDisposable
         if (expressions.FaceExpression is { } face)
         {
             var count = Math.Min(FaceExpressionNames.Length, face.Length);
+            var tongueActive = IsTongueActive(face);
             for (int i = 0; i < count; i++)
             {
+                if (i >= TongueDirectionalStartFaceIndex && !tongueActive)
+                    continue;
                 var sample = face[i];
                 if (!float.IsFinite(sample))
                     continue;
@@ -315,6 +355,7 @@ public class CalibrationService : ICalibrationService, IDisposable
         CalibrationProfileInfo selected;
         Dictionary<string, CalibrationParameter> snapshot;
         CalibrationProfilesDocument? docSnapshot;
+        bool profilesChanged = false;
 
         lock (_updateGate)
         {
@@ -330,12 +371,22 @@ public class CalibrationService : ICalibrationService, IDisposable
 
             _activeProfile = target;
             ApplyParametersLocked(target.Parameters);
+
+            // When Auto-Calibration is already running, fork a working copy from the selected
+            // manual profile so its saved bounds stay intact while preserving its lower floors.
+            if (_autoCalibrationEnabled && !target.IsAutoCalibration)
+            {
+                SwitchToAutoCalibrationProfileLocked(copyCurrentBounds: true, out profilesChanged);
+            }
+
             snapshot = SnapshotCurrentSettingsLocked();
             docSnapshot = SnapshotDocumentLocked();
             selected = ToInfo(_activeProfile);
         }
 
         PersistAll(docSnapshot, snapshot, saveActiveProfileId: true);
+        if (profilesChanged)
+            ProfilesChanged?.Invoke();
         ActiveProfileChanged?.Invoke();
         return selected;
     }
@@ -820,12 +871,67 @@ public class CalibrationService : ICalibrationService, IDisposable
         }
     }
 
+    private static bool IsTongueActive(float[] face) =>
+        face.Length > TongueOutFaceIndex &&
+        float.IsFinite(face[TongueOutFaceIndex]) &&
+        face[TongueOutFaceIndex] >= TongueAutoCalActiveThreshold;
+
+    private bool SwitchToAutoCalibrationProfileLocked(bool copyCurrentBounds, out bool created)
+    {
+        created = false;
+        if (_activeProfile.IsAutoCalibration)
+            return false;
+
+        var source = _activeProfile;
+        source.Parameters = SnapshotCurrentSettingsLocked();
+
+        var desiredName = source.IsBuiltIn
+            ? DefaultAutoCalProfileName
+            : $"{source.Name} (Auto-Cal)";
+
+        var existing = _profiles.FirstOrDefault(p =>
+            p.IsAutoCalibration &&
+            (string.Equals(p.AutoCalSourceProfileId, source.Id, StringComparison.Ordinal) ||
+             string.Equals(p.Name, desiredName, StringComparison.OrdinalIgnoreCase)));
+
+        if (existing != null)
+        {
+            existing.AutoCalSourceProfileId = source.Id;
+            existing.EyeModelPath = NormalizeEyeModelPath(source.EyeModelPath);
+            if (copyCurrentBounds)
+                existing.Parameters = CloneParameters(source.Parameters);
+            existing.UpdatedUtc = DateTime.UtcNow;
+            _activeProfile = existing;
+            ApplyParametersLocked(existing.Parameters);
+            return true;
+        }
+
+        var working = new CalibrationProfile
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Name = MakeUniqueNameLocked(desiredName),
+            IsBuiltIn = false,
+            IsAutoCalibration = true,
+            AutoCalSourceProfileId = source.Id,
+            EyeModelPath = NormalizeEyeModelPath(source.EyeModelPath),
+            Parameters = copyCurrentBounds ? CloneParameters(source.Parameters) : CreateFactoryDefaultParameters(),
+            UpdatedUtc = DateTime.UtcNow
+        };
+        _profiles.Add(working);
+        _activeProfile = working;
+        ApplyParametersLocked(working.Parameters);
+        created = true;
+        return true;
+    }
+
     private static float ComputeAutoCalLowerFloor(CalibrationParameter param)
     {
-        // An unfinished auto-calibration seed [0.5, 0.5] must expand freely down to Min.
+        // An unfinished auto-calibration seed ([0.5, 0.5] or tongue [0.5, 0.8]) must expand freely down to Min.
         // Any other configured Lower bound (e.g. a user's manual rest deadzone in a profile)
         // acts as a floor so auto-calibration cannot wipe it down to 0.
-        if (MathF.Abs(param.Lower - AutoCalSeed) < 1e-5f && MathF.Abs(param.Upper - AutoCalSeed) < 1e-5f)
+        if (MathF.Abs(param.Lower - AutoCalSeed) < 1e-5f &&
+            (MathF.Abs(param.Upper - AutoCalSeed) < 1e-5f ||
+             MathF.Abs(param.Upper - TongueAutoCalUpperSeed) < 1e-5f))
             return param.Min;
 
         return Math.Clamp(param.Lower, param.Min, param.Max);
@@ -856,6 +962,8 @@ public class CalibrationService : ICalibrationService, IDisposable
                 Id = p.Id,
                 Name = p.Name,
                 IsBuiltIn = p.IsBuiltIn,
+                IsAutoCalibration = p.IsAutoCalibration,
+                AutoCalSourceProfileId = p.AutoCalSourceProfileId,
                 EyeModelPath = p.EyeModelPath,
                 Parameters = CloneParameters(p.Parameters),
                 UpdatedUtc = p.UpdatedUtc
@@ -979,7 +1087,7 @@ public class CalibrationService : ICalibrationService, IDisposable
     }
 
     private static CalibrationProfileInfo ToInfo(CalibrationProfile profile) =>
-        new(profile.Id, profile.Name, profile.IsBuiltIn, profile.EyeModelPath, profile.UpdatedUtc);
+        new(profile.Id, profile.Name, profile.IsBuiltIn, profile.EyeModelPath, profile.UpdatedUtc, profile.IsAutoCalibration);
 
     public void ResetValues() => ResetBounds(lower: true, upper: true);
     public void ResetMinimums() => ResetBounds(lower: true, upper: false);
@@ -1006,24 +1114,61 @@ public class CalibrationService : ICalibrationService, IDisposable
 
     public void ResetAutoCalibration()
     {
+        bool profilesChanged = false;
+        bool activeChanged = false;
+        CalibrationProfilesDocument? docSnapshot = null;
+        Dictionary<string, CalibrationParameter>? paramSnapshot = null;
+
         lock (_updateGate)
         {
             if (_disposed) return;
+
+            // Never wipe a saved manual profile or Generic Default in place; switch to a dedicated Auto-Cal profile first.
+            if (!_activeProfile.IsAutoCalibration)
+            {
+                activeChanged = SwitchToAutoCalibrationProfileLocked(copyCurrentBounds: true, out profilesChanged);
+            }
+
             for (int i = 0; i < FaceExpressionNames.Length; i++)
                 SeedRange(i);
 
             foreach (var (parameter, _) in EyeLidExpressions)
                 SeedRange(parameter);
-            _dirty = true;
+
+            if (activeChanged)
+            {
+                _dirty = false;
+                _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                paramSnapshot = SnapshotCurrentSettingsLocked();
+                _activeProfile.Parameters = CloneParameters(paramSnapshot);
+                _activeProfile.UpdatedUtc = DateTime.UtcNow;
+                docSnapshot = SnapshotDocumentLocked();
+            }
+            else
+            {
+                _dirty = true;
+            }
         }
-        FlushPendingSettings();
+
+        if (activeChanged && paramSnapshot != null)
+            PersistAll(docSnapshot, paramSnapshot, saveActiveProfileId: true);
+        else
+            FlushPendingSettings();
+
+        if (profilesChanged)
+            ProfilesChanged?.Invoke();
+        if (activeChanged)
+            ActiveProfileChanged?.Invoke();
         AutoCalibrationReset?.Invoke();
     }
 
     private void SeedRange(int index)
     {
         var current = _expressionSettings[index];
-        Volatile.Write(ref _expressionSettings[index], new CalibrationParameter(AutoCalSeed, AutoCalSeed, current.Min, current.Max));
+        var upperSeed = index >= TongueOutFaceIndex && index < FaceExpressionNames.Length
+            ? TongueAutoCalUpperSeed
+            : AutoCalSeed;
+        Volatile.Write(ref _expressionSettings[index], new CalibrationParameter(AutoCalSeed, upperSeed, current.Min, current.Max));
         Volatile.Write(ref _autoCalLowerFloors[index], current.Min);
     }
 

@@ -3,6 +3,8 @@ using Baballonia.Services;
 using Baballonia.Services.events;
 using OpenCvSharp;
 using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Channels;
@@ -64,50 +66,82 @@ public sealed record FaceCaptureLabel(
 
 /// <summary>
 /// Records frames from the face or eye pipeline into a capture .bin while a label is set.
-/// Frames arriving with no label (tutorials, prep countdowns) are dropped.
+/// Frames arriving with no label (tutorials, prep countdowns) are dropped without cloning or locking.
+/// Capture rate is capped (~30 fps by default) and JPEG encoding runs on a dedicated BelowNormal thread
+/// with pooled Mats so live inference and the VR overlay stay smooth throughout long guided routines.
 /// </summary>
-public sealed class FaceCaptureRecorder(
-    FaceCaptureSource source,
-    string binPath,
-    IFacePipelineEventBus facePipelineEventBus,
-    IEyePipelineEventBus eyePipelineEventBus) : IAsyncDisposable
+public sealed class FaceCaptureRecorder : IAsyncDisposable
 {
     private const int JpegQuality = 85;
+    private const int MaxQueuedFrames = 8;
+    private const int MaxPooledMats = 20;
+    internal static readonly TimeSpan DefaultMinFrameInterval = TimeSpan.FromMilliseconds(33);
 
-    private sealed record PendingFrame(CaptureFrameHeader Header, Mat Left, Mat Right) : IDisposable
-    {
-        public void Dispose()
-        {
-            Left.Dispose();
-            Right.Dispose();
-        }
-    }
+    private sealed record PendingFrame(CaptureFrameHeader Header, Mat Left, Mat Right);
+
+    private readonly FaceCaptureSource _source;
+    private readonly IFacePipelineEventBus _facePipelineEventBus;
+    private readonly IEyePipelineEventBus _eyePipelineEventBus;
+    private readonly long _minFrameIntervalTicks;
 
     // TryWrite rejects new pairs when the encoder falls behind. Never block the tracking loop.
     private readonly Channel<PendingFrame> _frames = Channel.CreateBounded<PendingFrame>(
-        new BoundedChannelOptions(8) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+        new BoundedChannelOptions(MaxQueuedFrames) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+
+    private readonly ConcurrentBag<Mat> _matPool = new();
+    private int _matPoolCount;
 
     private readonly object _pendingLock = new();
+    private volatile FaceCaptureLabel? _activeLabel;
     private FaceCaptureLabel? _label;
     private Mat? _pendingRaw;
     private ulong _pendingRawTimestamp;
+    private long _nextCaptureTicks;
+    private int _queuedFrames;
     private Task? _writerTask;
     private int _frameCount;
+    private int _droppedFrames;
     private bool _subscribed;
 
-    public string BinPath { get; } = binPath;
+    public FaceCaptureRecorder(
+        FaceCaptureSource source,
+        string binPath,
+        IFacePipelineEventBus facePipelineEventBus,
+        IEyePipelineEventBus eyePipelineEventBus,
+        TimeSpan? minFrameInterval = null)
+    {
+        _source = source;
+        BinPath = binPath;
+        _facePipelineEventBus = facePipelineEventBus;
+        _eyePipelineEventBus = eyePipelineEventBus;
+        var interval = minFrameInterval ?? DefaultMinFrameInterval;
+        _minFrameIntervalTicks = interval > TimeSpan.Zero
+            ? Math.Max(1L, (long)(interval.TotalSeconds * Stopwatch.Frequency))
+            : 0L;
+    }
+
+    public string BinPath { get; }
 
     /// <summary>Frames accepted so far (labelled frames only).</summary>
     public int FrameCount => Volatile.Read(ref _frameCount);
+
+    /// <summary>Frames skipped due to rate limiting or encoder backpressure.</summary>
+    internal int DroppedFrames => Volatile.Read(ref _droppedFrames);
 
     /// <summary>Switch labels and return the first frame index for the new segment atomically.</summary>
     public int SetLabel(FaceCaptureLabel? label)
     {
         lock (_pendingLock)
         {
-            _pendingRaw?.Dispose();
-            _pendingRaw = null;
+            if (_pendingRaw != null)
+            {
+                ReturnMat(_pendingRaw);
+                _pendingRaw = null;
+            }
             _label = label;
+            _activeLabel = label;
+            // Always allow the very first frame of a new prompt/phase immediately.
+            Volatile.Write(ref _nextCaptureTicks, 0);
             return _frameCount;
         }
     }
@@ -116,16 +150,37 @@ public sealed class FaceCaptureRecorder(
     {
         Directory.CreateDirectory(Path.GetDirectoryName(BinPath)!);
         var stream = new FileStream(BinPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
-        _writerTask = Task.Run(() => WriteLoopAsync(stream));
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _writerTask = completion.Task;
 
-        if (source == FaceCaptureSource.FaceCamera)
+        // Keep CPU-heavy dual JPEG encoding off the ThreadPool and below inference/UI priority.
+        var encoderThread = new Thread(() =>
         {
-            facePipelineEventBus.Subscribe<FacePipelineEvents.NewFrameEvent>(OnRawFaceFrame);
-            facePipelineEventBus.Subscribe<FacePipelineEvents.NewTransformedFrameEvent>(OnTransformedFaceFrame);
+            try
+            {
+                WriteLoop(stream);
+                completion.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                completion.TrySetException(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Priority = ThreadPriority.BelowNormal,
+            Name = "Guided face capture encoder"
+        };
+        encoderThread.Start();
+
+        if (_source == FaceCaptureSource.FaceCamera)
+        {
+            _facePipelineEventBus.Subscribe<FacePipelineEvents.NewFrameEvent>(OnRawFaceFrame);
+            _facePipelineEventBus.Subscribe<FacePipelineEvents.NewTransformedFrameEvent>(OnTransformedFaceFrame);
         }
         else
         {
-            eyePipelineEventBus.Subscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnEyeFrame);
+            _eyePipelineEventBus.Subscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnEyeFrame);
         }
 
         _subscribed = true;
@@ -139,6 +194,7 @@ public sealed class FaceCaptureRecorder(
         _frames.Writer.TryComplete();
         if (_writerTask != null)
             await _writerTask;
+        DrainPool();
     }
 
     public async ValueTask DisposeAsync() => await StopAsync();
@@ -181,33 +237,43 @@ public sealed class FaceCaptureRecorder(
         if (!_subscribed) return;
         _subscribed = false;
 
-        if (source == FaceCaptureSource.FaceCamera)
+        if (_source == FaceCaptureSource.FaceCamera)
         {
-            facePipelineEventBus.Unsubscribe<FacePipelineEvents.NewFrameEvent>(OnRawFaceFrame);
-            facePipelineEventBus.Unsubscribe<FacePipelineEvents.NewTransformedFrameEvent>(OnTransformedFaceFrame);
+            _facePipelineEventBus.Unsubscribe<FacePipelineEvents.NewFrameEvent>(OnRawFaceFrame);
+            _facePipelineEventBus.Unsubscribe<FacePipelineEvents.NewTransformedFrameEvent>(OnTransformedFaceFrame);
         }
         else
         {
-            eyePipelineEventBus.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnEyeFrame);
+            _eyePipelineEventBus.Unsubscribe<EyePipelineEvents.NewTransformedFrameEvent>(OnEyeFrame);
         }
     }
 
-    private async Task WriteLoopAsync(FileStream stream)
+    private void WriteLoop(FileStream stream)
     {
         try
         {
-            await using (stream)
+            using (stream)
             {
-                await foreach (var pair in _frames.Reader.ReadAllAsync())
+                var reader = _frames.Reader;
+                while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
                 {
-                    using (pair)
+                    while (reader.TryRead(out var pair))
                     {
-                        CaptureBin.IO.CaptureBin.WriteFrame(stream, new Frame
+                        Interlocked.Decrement(ref _queuedFrames);
+                        try
                         {
-                            Header = pair.Header,
-                            LeftJpeg = Encode(pair.Left),
-                            RightJpeg = Encode(pair.Right)
-                        });
+                            CaptureBin.IO.CaptureBin.WriteFrame(stream, new Frame
+                            {
+                                Header = pair.Header,
+                                LeftJpeg = Encode(pair.Left),
+                                RightJpeg = Encode(pair.Right)
+                            });
+                        }
+                        finally
+                        {
+                            ReturnMat(pair.Left);
+                            ReturnMat(pair.Right);
+                        }
                     }
                 }
             }
@@ -216,32 +282,121 @@ public sealed class FaceCaptureRecorder(
         {
             // An encoder or disk error can leave owned images waiting in the channel.
             _frames.Writer.TryComplete();
-            while (_frames.Reader.TryRead(out var pair)) pair.Dispose();
+            while (_frames.Reader.TryRead(out var pair))
+            {
+                Interlocked.Decrement(ref _queuedFrames);
+                ReturnMat(pair.Left);
+                ReturnMat(pair.Right);
+            }
         }
     }
 
-    // The pipeline owns the input Mats. Snapshot them before returning from the callbacks.
+    private bool ShouldSkipBeforeClone(long nowTicks)
+    {
+        if (_activeLabel == null)
+            return true;
+
+        if (_minFrameIntervalTicks > 0 && nowTicks < Volatile.Read(ref _nextCaptureTicks))
+        {
+            Interlocked.Increment(ref _droppedFrames);
+            return true;
+        }
+
+        if (Volatile.Read(ref _queuedFrames) >= MaxQueuedFrames)
+        {
+            Interlocked.Increment(ref _droppedFrames);
+            return true;
+        }
+
+        return false;
+    }
+
+    private Mat RentAndCopy(Mat source)
+    {
+        Mat dest;
+        if (_matPool.TryTake(out var pooled))
+        {
+            Interlocked.Decrement(ref _matPoolCount);
+            dest = pooled;
+        }
+        else
+        {
+            dest = new Mat();
+        }
+        source.CopyTo(dest);
+        return dest;
+    }
+
+    private void ReturnMat(Mat mat)
+    {
+        if (mat.IsDisposed)
+            return;
+
+        if (Interlocked.Increment(ref _matPoolCount) <= MaxPooledMats)
+        {
+            _matPool.Add(mat);
+        }
+        else
+        {
+            Interlocked.Decrement(ref _matPoolCount);
+            mat.Dispose();
+        }
+    }
+
+    private void DrainPool()
+    {
+        while (_matPool.TryTake(out var mat))
+        {
+            Interlocked.Decrement(ref _matPoolCount);
+            mat.Dispose();
+        }
+    }
+
+    // The pipeline owns the input Mats. Snapshot them before returning from the callbacks,
+    // skipping completely (no lock, no clone) when unlabelled, rate-limited, or backpressured.
     private void OnRawFaceFrame(FacePipelineEvents.NewFrameEvent e)
     {
+        var nowTicks = Stopwatch.GetTimestamp();
+        if (ShouldSkipBeforeClone(nowTicks) || e.image == null || e.image.Empty())
+            return;
+
         lock (_pendingLock)
         {
-            _pendingRaw?.Dispose();
-            _pendingRaw = null;
-            if (_label == null || e.image == null || e.image.Empty()) return;
+            if (_label == null)
+                return;
+
+            if (_pendingRaw != null)
+                e.image.CopyTo(_pendingRaw);
+            else
+                _pendingRaw = RentAndCopy(e.image);
             _pendingRawTimestamp = NowMs();
-            _pendingRaw = e.image.Clone();
         }
     }
 
     private void OnTransformedFaceFrame(FacePipelineEvents.NewTransformedFrameEvent e)
     {
+        if (_activeLabel == null || e.image == null || e.image.Empty())
+            return;
+
         lock (_pendingLock)
         {
-            if (_label == null || _pendingRaw == null || e.image == null || e.image.Empty()) return;
-            var transformed = e.image.Clone();
+            if (_label == null || _pendingRaw == null)
+                return;
+
+            var nowTicks = Stopwatch.GetTimestamp();
+            if (Volatile.Read(ref _queuedFrames) >= MaxQueuedFrames)
+            {
+                ReturnMat(_pendingRaw);
+                _pendingRaw = null;
+                Interlocked.Increment(ref _droppedFrames);
+                return;
+            }
+
+            var transformed = RentAndCopy(e.image);
             var raw = _pendingRaw;
             _pendingRaw = null;
-            Enqueue(_label, raw, _pendingRawTimestamp, transformed, NowMs());
+            if (Enqueue(_label, raw, _pendingRawTimestamp, transformed, NowMs()) && _minFrameIntervalTicks > 0)
+                Volatile.Write(ref _nextCaptureTicks, nowTicks + _minFrameIntervalTicks);
         }
     }
 
@@ -249,17 +404,24 @@ public sealed class FaceCaptureRecorder(
 
     private void OnEyeFrame(EyePipelineEvents.NewTransformedFrameEvent e)
     {
+        var nowTicks = Stopwatch.GetTimestamp();
+        if (ShouldSkipBeforeClone(nowTicks) || e.HasStaleEye || !IsEyePair(e.image))
+            return;
+
         lock (_pendingLock)
         {
-            if (_label == null || e.HasStaleEye || !IsEyePair(e.image)) return;
+            if (_label == null)
+                return;
+
             var time = NowMs();
             // Split creates independent Mats. Eye calibration stores channel 1 as the left eye.
             var images = e.image.Split();
-            Enqueue(_label, images[1], time, images[0], time);
+            if (Enqueue(_label, images[1], time, images[0], time) && _minFrameIntervalTicks > 0)
+                Volatile.Write(ref _nextCaptureTicks, nowTicks + _minFrameIntervalTicks);
         }
     }
 
-    private void Enqueue(FaceCaptureLabel label, Mat left, ulong leftTimestamp, Mat right, ulong rightTimestamp)
+    private bool Enqueue(FaceCaptureLabel label, Mat left, ulong leftTimestamp, Mat right, ulong rightTimestamp)
     {
         var eye = label.EyeLabels;
         var header = new CaptureFrameHeader
@@ -273,14 +435,22 @@ public sealed class FaceCaptureRecorder(
             Timestamp = NowMs(),
             TimestampLeft = leftTimestamp,
             TimestampRight = rightTimestamp,
-            RoutineState = FaceCaptureFlags.Compose(label, source == FaceCaptureSource.EyeCameras)
+            RoutineState = FaceCaptureFlags.Compose(label, _source == FaceCaptureSource.EyeCameras)
         };
 
         var pair = new PendingFrame(header, left, right);
+        Interlocked.Increment(ref _queuedFrames);
         if (_frames.Writer.TryWrite(pair))
+        {
             Interlocked.Increment(ref _frameCount);
-        else
-            pair.Dispose();
+            return true;
+        }
+
+        Interlocked.Decrement(ref _queuedFrames);
+        Interlocked.Increment(ref _droppedFrames);
+        ReturnMat(pair.Left);
+        ReturnMat(pair.Right);
+        return false;
     }
 
     private static byte[] Encode(Mat image)

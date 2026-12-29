@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -102,5 +103,63 @@ public sealed class TrackingOscPacketsTests
             (await receiver.ReceiveAsync(timeout.Token)).Buffer);
         CollectionAssert.AreEqual(packets[1], (await receiver.ReceiveAsync(timeout.Token)).Buffer);
         CollectionAssert.AreEqual(packets[0], (await receiver.ReceiveAsync(timeout.Token)).Buffer);
+    }
+
+    [TestMethod]
+    public void VrcFaceTrackingPayloadMapsDerivedMouthAndEyeBrowKeysToOfficialIndices()
+    {
+        const int payloadOffset = 28;
+        var payload = new VrcFaceTrackingPayload();
+        var faceNames = ParameterSenderService.FaceExpressionMap.Keys.ToList();
+
+        // Indexed face dispatch (used on ParameterSenderService hot path)
+        payload.SetFace(faceNames.IndexOf("NoseSneerLeft"), 0.40f);
+        payload.SetFace(faceNames.IndexOf("NoseSneerRight"), 0.50f);
+        payload.SetFace(faceNames.IndexOf("MouthShrugLower"), 0.60f);
+        payload.SetFace(faceNames.IndexOf("MouthSmileLeft"), 0.70f);
+        payload.SetFace(faceNames.IndexOf("MouthSmileRight"), 0.80f);
+
+        // Eye widen / squint / brow expressions
+        payload.SetEyeExpression("LeftEyeSquint", 0.20f);
+        payload.SetEyeExpression("RightEyeSquint", 0.25f);
+        payload.SetEyeExpression("LeftEyeWiden", 0.30f);
+        payload.SetEyeExpression("RightEyeWiden", 0.35f);
+        payload.SetEyeExpression("LeftEyeBrow", 0.45f);
+        payload.SetEyeExpression("RightEyeBrow", 0.55f);
+
+        var packet = payload.BuildPacket().ToArray();
+        static byte Expected(float v) => (byte)(Math.Clamp(v, 0f, 1f) * 255);
+
+        Assert.AreEqual(Expected(0.25f), packet[payloadOffset + 14]); // EyeSquintRight
+        Assert.AreEqual(Expected(0.20f), packet[payloadOffset + 15]); // EyeSquintLeft
+        Assert.AreEqual(Expected(0.35f), packet[payloadOffset + 16]); // EyeWideRight
+        Assert.AreEqual(Expected(0.30f), packet[payloadOffset + 17]); // EyeWideLeft
+        Assert.AreEqual(Expected(0.55f), packet[payloadOffset + 18]); // BrowPinchRight
+        Assert.AreEqual(Expected(0.45f), packet[payloadOffset + 19]); // BrowPinchLeft
+        Assert.AreEqual(Expected(0.55f), packet[payloadOffset + 20]); // BrowLowererRight
+        Assert.AreEqual(Expected(0.45f), packet[payloadOffset + 21]); // BrowLowererLeft
+        Assert.AreEqual(Expected(0.35f), packet[payloadOffset + 22]); // BrowInnerUpRight
+        Assert.AreEqual(Expected(0.30f), packet[payloadOffset + 23]); // BrowInnerUpLeft
+        Assert.AreEqual(Expected(0.35f), packet[payloadOffset + 24]); // BrowOuterUpRight
+        Assert.AreEqual(Expected(0.30f), packet[payloadOffset + 25]); // BrowOuterUpLeft
+
+        Assert.AreEqual(Expected(0.60f), packet[payloadOffset + 42]); // JawMandibleRaise
+        Assert.AreEqual(Expected(0.50f), packet[payloadOffset + 60]); // MouthUpperDeepenRight
+        Assert.AreEqual(Expected(0.40f), packet[payloadOffset + 61]); // MouthUpperDeepenLeft
+        Assert.AreEqual(Expected(0.50f), packet[payloadOffset + 62]); // NoseSneerRight
+        Assert.AreEqual(Expected(0.40f), packet[payloadOffset + 63]); // NoseSneerLeft
+        Assert.AreEqual(Expected(0.80f), packet[payloadOffset + 70]); // MouthCornerPullRight
+        Assert.AreEqual(Expected(0.70f), packet[payloadOffset + 71]); // MouthCornerPullLeft
+        Assert.AreEqual(Expected(0.80f), packet[payloadOffset + 72]); // MouthCornerSlantRight
+        Assert.AreEqual(Expected(0.70f), packet[payloadOffset + 73]); // MouthCornerSlantLeft
+        Assert.AreEqual(Expected(0.60f), packet[payloadOffset + 81]); // MouthRaiserLower
+
+        // ClearEyes zeroes eye & brow keys (0..25) without clearing face keys.
+        payload.ClearEyes();
+        packet = payload.BuildPacket().ToArray();
+        for (int k = 0; k < 26; k++)
+            Assert.AreEqual(0, packet[payloadOffset + k], $"Eye/brow key {k} should be cleared");
+        Assert.AreEqual(Expected(0.60f), packet[payloadOffset + 42]);
+        Assert.AreEqual(Expected(0.80f), packet[payloadOffset + 72]);
     }
 }

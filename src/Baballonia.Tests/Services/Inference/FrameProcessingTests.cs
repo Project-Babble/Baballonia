@@ -116,4 +116,31 @@ public class FrameProcessingTests
         Assert.AreEqual(126d, Cv2.Mean(next).Val0, 1e-6);
         Assert.AreEqual(84d, Cv2.Mean(result).Val0, 1e-6);
     }
+
+    [TestMethod]
+    public void Transformer_ContrastMatchesAcrossApplyAndFusedTensorAndDefaultsFromLegacyJson()
+    {
+        // Legacy settings JSON without "Contrast" must deserialize with neutral 1.0.
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<CameraSettings>(
+            """{"Camera":2,"Roi":{"X":0,"Y":0,"Width":16,"Height":16},"RotationRadians":0,"Gamma":1.25,"UseRedChannel":false,"UseHorizontalFlip":false,"UseVerticalFlip":false}""");
+        Assert.IsNotNull(legacy);
+        Assert.AreEqual(1f, legacy.Contrast, 1e-6f);
+
+        using var input = new Mat(16, 16, MatType.CV_8UC1);
+        input.SetTo(Scalar.All(180));
+        using var transform = new ImageTransformer
+        {
+            Transformation = new CameraSettings(Camera.Face, new RegionOfInterest(0, 0, 16, 16), Gamma: 1f, Contrast: 1.5f),
+            TargetSize = new Size(16, 16)
+        };
+
+        // Expected: (180 - 127.5) * 1.5 + 127.5 = 206.25 -> 206
+        using var matResult = transform.Apply(input);
+        Assert.IsNotNull(matResult);
+        Assert.AreEqual(206d, Cv2.Mean(matResult).Val0, 1e-6);
+
+        var tensor = new DenseTensor<float>([1, 1, 16, 16]);
+        Assert.IsTrue(transform.TryApplyToTensor(input, tensor));
+        Assert.AreEqual(206f / 255f, tensor[0, 0, 8, 8], 1e-6f);
+    }
 }

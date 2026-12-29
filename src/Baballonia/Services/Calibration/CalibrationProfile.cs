@@ -11,6 +11,8 @@ public sealed class CalibrationProfile
     public string Id { get; set; } = string.Empty;
     public string Name { get; set; } = string.Empty;
     public bool IsBuiltIn { get; set; }
+    public bool IsAutoCalibration { get; set; }
+    public string? AutoCalSourceProfileId { get; set; }
     public string? EyeModelPath { get; set; }
     public Dictionary<string, CalibrationParameter> Parameters { get; set; } = new(StringComparer.Ordinal);
     public DateTime UpdatedUtc { get; set; } = DateTime.UtcNow;
@@ -21,7 +23,8 @@ public sealed record CalibrationProfileInfo(
     string Name,
     bool IsBuiltIn,
     string? EyeModelPath,
-    DateTime UpdatedUtc)
+    DateTime UpdatedUtc,
+    bool IsAutoCalibration = false)
 {
     public override string ToString() => Name;
 }

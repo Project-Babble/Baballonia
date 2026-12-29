@@ -557,6 +557,11 @@ public class ParameterSenderService : BackgroundService
             }
         }
 
+        var autoCalEnabled = _calibrationService.AutoCalibrationEnabled;
+        var tongueOutIndex = CalibrationService.TongueOutFaceIndex;
+        var tongueDirStartIndex = CalibrationService.TongueDirectionalStartFaceIndex;
+        float tongueDirGate = 1f;
+
         for (var i = 0; i < faceCount; i++)
         {
             var (name, packet) = faceChannels[i];
@@ -565,6 +570,13 @@ public class ParameterSenderService : BackgroundService
                 : _calibrationService.GetExpressionSettings(name);
             var value = Math.Clamp(face![i].Remap(settings.Lower, settings.Upper, settings.Min, settings.Max),
                 settings.Min, settings.Max);
+            if (autoCalEnabled)
+            {
+                if (i == tongueOutIndex)
+                    tongueDirGate = Math.Clamp((value - 0.02f) / 0.13f, 0f, 1f);
+                else if (i >= tongueDirStartIndex)
+                    value *= tongueDirGate;
+            }
             TrackingOscPackets.SetValue(packet, value);
             messages[eyeCount + i] = packet;
             if (bundledActive)

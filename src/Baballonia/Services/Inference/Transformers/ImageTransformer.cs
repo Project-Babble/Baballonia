@@ -21,8 +21,10 @@ public class ImageTransformer : IImageTransformer, IDisposable
     private Size _matrixTarget;
     private byte[]? _gammaLut;
     private float _gammaLutValue = float.NaN;
+    private float _gammaLutContrast = float.NaN;
     private float[]? _floatLut;
     private float _floatLutValue = float.NaN;
+    private float _floatLutContrast = float.NaN;
 
     // Precomputed separable bilinear resize tables and L1-resident scratch rows for TryApplyToTensor.
     private int[] _x0 = [];
@@ -98,8 +100,9 @@ public class ImageTransformer : IImageTransformer, IDisposable
         bool flipH = settings.UseHorizontalFlip;
         bool flipV = settings.UseVerticalFlip;
         bool useRed = settings.UseRedChannel;
-        bool identityGamma = settings.Gamma == 1f;
-        var floatLut = GetFloatLut(settings.Gamma);
+        float contrast = NormalizeContrast(settings.Contrast);
+        bool identityGamma = settings.Gamma == 1f && contrast == 1f;
+        var floatLut = GetFloatLut(settings.Gamma, contrast);
 
         long step = image.Step();
         byte* srcBase = image.DataPointer + roiY * step + (long)roiX * channels;
@@ -593,25 +596,29 @@ public class ImageTransformer : IImageTransformer, IDisposable
             dst[x] = (byte)Math.Clamp((int)(src[x] * 255f + 0.5f), 0, 255);
     }
 
-    private float[] GetFloatLut(float gamma)
+    private static float NormalizeContrast(float contrast) =>
+        contrast > 0f && float.IsFinite(contrast) ? contrast : 1f;
+
+    private float[] GetFloatLut(float gamma, float contrast)
     {
-        if (_floatLut != null && _floatLutValue == gamma)
+        if (_floatLut != null && _floatLutValue == gamma && _floatLutContrast == contrast)
             return _floatLut;
 
         var lut = _floatLut ??= new float[256];
         const float inv255 = 1f / 255f;
-        if (gamma == 1f)
+        if (gamma == 1f && contrast == 1f)
         {
             for (int i = 0; i < 256; i++)
                 lut[i] = i * inv255;
         }
         else
         {
-            var gammaLut = GetGammaLut(gamma);
+            var gammaLut = GetGammaLut(gamma, contrast);
             for (int i = 0; i < 256; i++)
                 lut[i] = gammaLut[i] * inv255;
         }
         _floatLutValue = gamma;
+        _floatLutContrast = contrast;
         return lut;
     }
 
@@ -634,6 +641,8 @@ public class ImageTransformer : IImageTransformer, IDisposable
         if (source.Empty() || TargetSize.Width <= 0 || TargetSize.Height <= 0)
             return false;
 
+        float contrast = NormalizeContrast(settings.Contrast);
+        bool hasTone = settings.Gamma != 1f || contrast != 1f;
         bool hasAffine = settings.RotationRadians != 0 || settings.UseHorizontalFlip || settings.UseVerticalFlip;
         if (!hasAffine && source.Size() == TargetSize)
         {
@@ -643,14 +652,14 @@ public class ImageTransformer : IImageTransformer, IDisposable
                     Cv2.ExtractChannel(source, destination, 0);
                 else
                     Cv2.CvtColor(source, destination, ColorConversionCodes.BGR2GRAY);
-                if (settings.Gamma != 1f)
-                    ApplyGamma(destination, destination, settings.Gamma);
+                if (hasTone)
+                    ApplyGamma(destination, destination, settings.Gamma, contrast);
                 return true;
             }
 
-            if (settings.Gamma != 1f)
+            if (hasTone)
             {
-                ApplyGamma(source, destination, settings.Gamma);
+                ApplyGamma(source, destination, settings.Gamma, contrast);
                 return true;
             }
 
@@ -668,10 +677,10 @@ public class ImageTransformer : IImageTransformer, IDisposable
             source = _adjusted;
         }
 
-        if (settings.Gamma != 1f)
+        if (hasTone)
         {
             _adjusted ??= new Mat();
-            ApplyGamma(source, _adjusted, settings.Gamma);
+            ApplyGamma(source, _adjusted, settings.Gamma, contrast);
             source = _adjusted;
         }
 
@@ -685,35 +694,42 @@ public class ImageTransformer : IImageTransformer, IDisposable
         return true;
     }
 
-    private void ApplyGamma(Mat source, Mat destination, float gamma)
+    private void ApplyGamma(Mat source, Mat destination, float gamma, float contrast)
     {
         if (source.Type() == MatType.CV_8UC1)
         {
-            ApplyGammaLut(source, destination, GetGammaLut(gamma));
+            ApplyGammaLut(source, destination, GetGammaLut(gamma, contrast));
             return;
         }
 
-        source.ConvertTo(destination, source.Type(), gamma);
+        double alpha = (double)gamma * contrast;
+        double beta = 127.5 * (1.0 - contrast);
+        source.ConvertTo(destination, source.Type(), alpha, beta);
     }
 
-    private byte[] GetGammaLut(float gamma)
+    private byte[] GetGammaLut(float gamma, float contrast)
     {
-        if (_gammaLut != null && _gammaLutValue == gamma)
+        if (_gammaLut != null && _gammaLutValue == gamma && _gammaLutContrast == contrast)
             return _gammaLut;
 
         var lut = _gammaLut ??= new byte[256];
         double scale = gamma;
+        double contrastScale = contrast;
         for (int i = 0; i < 256; i++)
         {
             double scaled = i * scale;
-            if (scaled >= 255.0)
+            double adjusted = contrastScale == 1.0
+                ? scaled
+                : (scaled - 127.5) * contrastScale + 127.5;
+            if (adjusted >= 255.0)
                 lut[i] = 255;
-            else if (!(scaled > 0.0))
+            else if (!(adjusted > 0.0))
                 lut[i] = 0;
             else
-                lut[i] = (byte)(int)Math.Round(scaled, MidpointRounding.ToEven);
+                lut[i] = (byte)(int)Math.Round(adjusted, MidpointRounding.ToEven);
         }
         _gammaLutValue = gamma;
+        _gammaLutContrast = contrast;
         return lut;
     }
 

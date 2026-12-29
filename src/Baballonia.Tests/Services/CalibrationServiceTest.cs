@@ -136,4 +136,51 @@ public class CalibrationServiceTest
         Assert.AreEqual(0f, float.NaN.Remap(0, 1, 0, 1));
         Assert.AreEqual(0.5f, 0.25f.Remap(0, 0.5f, 0, 1));
     }
+
+    [TestMethod]
+    public void AutoCalibration_TongueDirectionalChannelsIgnoreRestNoiseAndExpandWhenTongueOutIsActive()
+    {
+        _calibrationService.ResetAutoCalibration();
+        _calibrationService.AutoCalibrationEnabled = true;
+
+        var faceCount = ParameterSenderService.FaceExpressionMap.Count;
+        var tongueOutIdx = CalibrationService.TongueOutFaceIndex;
+        var tongueUpIdx = tongueOutIdx + 1;
+        var tongueDownIdx = tongueOutIdx + 2;
+
+        // Resting frames: TongueOut ~ 0.0005 while directional tongue channels sit at ~0.28 residual.
+        var restFace = new float[faceCount];
+        restFace[tongueOutIdx] = 0.0005f;
+        restFace[tongueUpIdx] = 0.28f;
+        restFace[tongueDownIdx] = 0.24f;
+        for (int i = 0; i < 20; i++)
+            _calibrationService.UpdateAutoCalibration(new(restFace, null));
+
+        var tongueOutRange = _calibrationService.GetExpressionSettings("TongueOut");
+        var tongueUpRange = _calibrationService.GetExpressionSettings("TongueUp");
+        var tongueDownRange = _calibrationService.GetExpressionSettings("TongueDown");
+
+        // TongueOut tracks resting floor without doubling via 0.5 upper; directional channels stay at [0.5, 0.8].
+        Assert.AreEqual(0.0005f, tongueOutRange.Lower, 1e-6f);
+        Assert.AreEqual(0.80f, tongueOutRange.Upper, 1e-6f);
+        Assert.AreEqual(0.5f, tongueUpRange.Lower, 1e-6f);
+        Assert.AreEqual(0.80f, tongueUpRange.Upper, 1e-6f);
+        Assert.AreEqual(0.5f, tongueDownRange.Lower, 1e-6f);
+        Assert.AreEqual(0.80f, tongueDownRange.Upper, 1e-6f);
+
+        // At rest, directional tongue noise maps to 0 instead of being amplified.
+        var restMappedUp = System.Math.Clamp(0.28f.Remap(tongueUpRange.Lower, tongueUpRange.Upper, 0f, 1f), 0f, 1f);
+        Assert.AreEqual(0f, restMappedUp, 1e-6f);
+
+        // Once the user sticks their tongue out, directional channels expand normally.
+        var activeFace = new float[faceCount];
+        activeFace[tongueOutIdx] = 0.90f;
+        activeFace[tongueUpIdx] = 0.92f;
+        activeFace[tongueDownIdx] = 0.06f;
+        _calibrationService.UpdateAutoCalibration(new(activeFace, null));
+
+        Assert.AreEqual(0.90f, _calibrationService.GetExpressionSettings("TongueOut").Upper, 1e-6f);
+        Assert.AreEqual(0.92f, _calibrationService.GetExpressionSettings("TongueUp").Upper, 1e-6f);
+        Assert.AreEqual(0.06f, _calibrationService.GetExpressionSettings("TongueDown").Lower, 1e-6f);
+    }
 }

@@ -38,5 +38,6 @@ public record CameraSettings
     float Gamma = 1f,
     bool UseRedChannel = false,
     bool UseHorizontalFlip = false,
-    bool UseVerticalFlip = false
+    bool UseVerticalFlip = false,
+    float Contrast = 1f
 );
