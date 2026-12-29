@@ -273,8 +273,14 @@ public class BabbleOsc
                 case 5: shapes[(int)UnifiedExpressions.JawForward].Weight = value; return true;
                 case 6: shapes[(int)UnifiedExpressions.JawLeft].Weight = value; return true;
                 case 7: shapes[(int)UnifiedExpressions.JawRight].Weight = value; return true;
-                case 8: shapes[(int)UnifiedExpressions.NoseSneerLeft].Weight = value; return true;
-                case 9: shapes[(int)UnifiedExpressions.NoseSneerRight].Weight = value; return true;
+                case 8:
+                    shapes[(int)UnifiedExpressions.NoseSneerLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.MouthUpperDeepenLeft].Weight = value;
+                    return true;
+                case 9:
+                    shapes[(int)UnifiedExpressions.NoseSneerRight].Weight = value;
+                    shapes[(int)UnifiedExpressions.MouthUpperDeepenRight].Weight = value;
+                    return true;
                 case 10:
                     shapes[(int)UnifiedExpressions.LipFunnelLowerLeft].Weight = value;
                     shapes[(int)UnifiedExpressions.LipFunnelLowerRight].Weight = value;
@@ -304,10 +310,19 @@ public class BabbleOsc
                     shapes[(int)UnifiedExpressions.LipSuckLowerRight].Weight = value;
                     return true;
                 case 16: shapes[(int)UnifiedExpressions.MouthRaiserUpper].Weight = value; return true;
-                case 17: shapes[(int)UnifiedExpressions.MouthRaiserLower].Weight = value; return true;
+                case 17:
+                    shapes[(int)UnifiedExpressions.MouthRaiserLower].Weight = value;
+                    shapes[(int)UnifiedExpressions.JawMandibleRaise].Weight = value;
+                    return true;
                 case 18: shapes[(int)UnifiedExpressions.MouthClosed].Weight = value; return true;
-                case 19: shapes[(int)UnifiedExpressions.MouthCornerPullLeft].Weight = value; return true;
-                case 20: shapes[(int)UnifiedExpressions.MouthCornerPullRight].Weight = value; return true;
+                case 19:
+                    shapes[(int)UnifiedExpressions.MouthCornerPullLeft].Weight = value;
+                    shapes[(int)UnifiedExpressions.MouthCornerSlantLeft].Weight = value;
+                    return true;
+                case 20:
+                    shapes[(int)UnifiedExpressions.MouthCornerPullRight].Weight = value;
+                    shapes[(int)UnifiedExpressions.MouthCornerSlantRight].Weight = value;
+                    return true;
                 case 21: shapes[(int)UnifiedExpressions.MouthFrownLeft].Weight = value; return true;
                 case 22: shapes[(int)UnifiedExpressions.MouthFrownRight].Weight = value; return true;
                 case 23: shapes[(int)UnifiedExpressions.MouthDimpleLeft].Weight = value; return true;
@@ -345,20 +360,38 @@ public class BabbleOsc
             case 45: data.Eye.Left.Gaze.x = value; return true;
             case 46: data.Eye.Left.Gaze.y = value; return true;
             case LeftEyeLidId: data.Eye.Left.Openness = value; return true;
-            case 48: data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value; return true;
+            case 48:
+                data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowOuterUpLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowInnerUpLeft].Weight = value;
+                return true;
             case 49: data.Shapes[(int)UnifiedExpressions.EyeSquintLeft].Weight = value; return true;
-            case 50: data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value; return true;
+            case 50:
+                data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowPinchLeft].Weight = value;
+                return true;
             case 51: data.Eye.Right.Gaze.x = value; return true;
             case 52: data.Eye.Right.Gaze.y = value; return true;
             case RightEyeLidId: data.Eye.Right.Openness = value; return true;
-            case 54: data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value; return true;
+            case 54:
+                data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowOuterUpRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowInnerUpRight].Weight = value;
+                return true;
             case 55: data.Shapes[(int)UnifiedExpressions.EyeSquintRight].Weight = value; return true;
-            case 56: data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value; return true;
+            case 56:
+                data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowPinchRight].Weight = value;
+                return true;
 
             /* combined eye params (single value driving both eyes) */
             case 57:
                 data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowOuterUpLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowInnerUpLeft].Weight = value;
                 data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowOuterUpRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowInnerUpRight].Weight = value;
                 return true;
             case 58:
                 data.Shapes[(int)UnifiedExpressions.EyeSquintLeft].Weight = value;
@@ -366,7 +399,9 @@ public class BabbleOsc
                 return true;
             case 59:
                 data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowPinchLeft].Weight = value;
                 data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowPinchRight].Weight = value;
                 return true;
 
             /* pupil dilation. VRCFaceTracking normalizes PupilDiameter_MM across the smallest and largest

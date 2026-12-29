@@ -51,8 +51,8 @@ public sealed partial class NativeVrcftService(
         { "JawForward", [UnifiedExpressions.JawForward] },
         { "JawLeft", [UnifiedExpressions.JawLeft] },
         { "JawRight", [UnifiedExpressions.JawRight] },
-        { "NoseSneerLeft", [UnifiedExpressions.NoseSneerLeft] },
-        { "NoseSneerRight", [UnifiedExpressions.NoseSneerRight] },
+        { "NoseSneerLeft", [UnifiedExpressions.NoseSneerLeft, UnifiedExpressions.MouthUpperDeepenLeft] },
+        { "NoseSneerRight", [UnifiedExpressions.NoseSneerRight, UnifiedExpressions.MouthUpperDeepenRight] },
         { "MouthFunnel", [UnifiedExpressions.LipFunnelLowerLeft, UnifiedExpressions.LipFunnelLowerRight, UnifiedExpressions.LipFunnelUpperLeft, UnifiedExpressions.LipFunnelUpperRight] },
         { "MouthPucker", [UnifiedExpressions.LipPuckerLowerLeft, UnifiedExpressions.LipPuckerLowerRight, UnifiedExpressions.LipPuckerUpperLeft, UnifiedExpressions.LipPuckerUpperRight] },
         { "MouthLeft", [UnifiedExpressions.MouthUpperLeft, UnifiedExpressions.MouthLowerLeft] },
@@ -60,10 +60,10 @@ public sealed partial class NativeVrcftService(
         { "MouthRollUpper", [UnifiedExpressions.LipSuckUpperLeft, UnifiedExpressions.LipSuckUpperRight] },
         { "MouthRollLower", [UnifiedExpressions.LipSuckLowerLeft, UnifiedExpressions.LipSuckLowerRight] },
         { "MouthShrugUpper", [UnifiedExpressions.MouthRaiserUpper] },
-        { "MouthShrugLower", [UnifiedExpressions.MouthRaiserLower] },
+        { "MouthShrugLower", [UnifiedExpressions.MouthRaiserLower, UnifiedExpressions.JawMandibleRaise] },
         { "MouthClose", [UnifiedExpressions.MouthClosed] },
-        { "MouthSmileLeft", [UnifiedExpressions.MouthCornerPullLeft] },
-        { "MouthSmileRight", [UnifiedExpressions.MouthCornerPullRight] },
+        { "MouthSmileLeft", [UnifiedExpressions.MouthCornerPullLeft, UnifiedExpressions.MouthCornerSlantLeft] },
+        { "MouthSmileRight", [UnifiedExpressions.MouthCornerPullRight, UnifiedExpressions.MouthCornerSlantRight] },
         { "MouthFrownLeft", [UnifiedExpressions.MouthFrownLeft] },
         { "MouthFrownRight", [UnifiedExpressions.MouthFrownRight] },
         { "MouthDimpleLeft", [UnifiedExpressions.MouthDimpleLeft] },
@@ -248,9 +248,60 @@ public sealed partial class NativeVrcftService(
             case "LeftEyeX": data.Eye.Left.Gaze.x = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
             case "LeftEyeY": data.Eye.Left.Gaze.y = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
             case "LeftEyeLid": data.Eye.Left.Openness = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
+            case "LeftEyeWiden":
+                data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowOuterUpLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowInnerUpLeft].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)(TrackingDomain.Eye | TrackingDomain.Face));
+                return;
+            case "LeftEyeSquint":
+                data.Shapes[(int)UnifiedExpressions.EyeSquintLeft].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)(TrackingDomain.Eye | TrackingDomain.Face));
+                return;
+            case "LeftEyeBrow":
+                data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowPinchLeft].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Face);
+                return;
             case "RightEyeX": data.Eye.Right.Gaze.x = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
             case "RightEyeY": data.Eye.Right.Gaze.y = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
             case "RightEyeLid": data.Eye.Right.Openness = value; Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Eye); return;
+            case "RightEyeWiden":
+                data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowOuterUpRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowInnerUpRight].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)(TrackingDomain.Eye | TrackingDomain.Face));
+                return;
+            case "RightEyeSquint":
+                data.Shapes[(int)UnifiedExpressions.EyeSquintRight].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)(TrackingDomain.Eye | TrackingDomain.Face));
+                return;
+            case "RightEyeBrow":
+                data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowPinchRight].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Face);
+                return;
+            case "CombinedEyeWiden":
+                data.Shapes[(int)UnifiedExpressions.EyeWideLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowOuterUpLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowInnerUpLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.EyeWideRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowOuterUpRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowInnerUpRight].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)(TrackingDomain.Eye | TrackingDomain.Face));
+                return;
+            case "CombinedEyeSquint":
+                data.Shapes[(int)UnifiedExpressions.EyeSquintLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.EyeSquintRight].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)(TrackingDomain.Eye | TrackingDomain.Face));
+                return;
+            case "CombinedEyeBrow":
+                data.Shapes[(int)UnifiedExpressions.BrowLowererLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowPinchLeft].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowLowererRight].Weight = value;
+                data.Shapes[(int)UnifiedExpressions.BrowPinchRight].Weight = value;
+                Interlocked.Or(ref _dirtyDomains, (int)TrackingDomain.Face);
+                return;
         }
 
         if (!FaceShapes.TryGetValue(name, out var shapes) || shapes.Length == 0)

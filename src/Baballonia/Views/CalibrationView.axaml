@@ -69,7 +69,7 @@
             <TextBlock
               Opacity="0.8"
               TextWrapping="Wrap"
-              Text="Save separate calibrations and eye models per avatar. Profiles persist across updates, and Generic Default is always available." />
+              Text="Save and switch between calibration profiles and eye models. Profiles persist across updates, and Generic Default is always available." />
           </StackPanel>
 
           <WrapPanel Orientation="Horizontal">

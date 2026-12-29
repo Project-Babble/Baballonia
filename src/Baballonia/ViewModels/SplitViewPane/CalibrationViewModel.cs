@@ -305,7 +305,7 @@ public partial class CalibrationViewModel : ViewModelBase, IDisposable
     private void BeginCreateProfile()
     {
         _isRenamingProfile = false;
-        ProfileNamePromptLabel = "New Avatar Profile Name";
+        ProfileNamePromptLabel = "New Profile Name";
         ProfileNameInput = string.Empty;
         IsEditingProfileName = true;
     }
