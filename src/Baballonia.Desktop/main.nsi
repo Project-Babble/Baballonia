@@ -1,6 +1,9 @@
 ;--------------------------------
 ;Includes
 
+  !define MUI_WELCOMEFINISHPAGE_BITMAP "Assets\MUI_WELCOMEFINISHPAGE_BITMAP_XL.bmp"
+  !include "ModernXL.nsh"
+
   !include "MUI2.nsh"
   !include "logiclib.nsh"
   !include "FileFunc.nsh"
@@ -11,12 +14,12 @@
   !define NAME "Baballonia"
   !define APPFILE "Baballonia.Desktop.exe"
   !define PUBLISHER "dfgHiatus - Paradigm Reality Enhancement Laboratories"
-  !define VERSION "1.1.0.9"
+  !define VERSION "v1.2.0.0"
   !ifdef WORKFLOW_VERSION ; override version string with one provided through GitHub Actions.
     !undef VERSION
     !define VERSION "${WORKFLOW_VERSION}"
   !endif
-  !define SLUG "${NAME} v${VERSION}"
+  !define SLUG "${NAME} ${VERSION}"
 
 ;--------------------------------
 ;General
@@ -43,7 +46,7 @@
 
   !define MUI_ICON "Assets\IconOpaque.ico"
   !define MUI_HEADERIMAGE
-  !define MUI_WELCOMEFINISHPAGE_BITMAP "Assets\MUI_WELCOMEFINISHPAGE_BITMAP.bmp"
+;  !define MUI_WELCOMEFINISHPAGE_BITMAP "Assets\MUI_WELCOMEFINISHPAGE_BITMAP.bmp"
   !define MUI_HEADERIMAGE_BITMAP "Assets\MUI_HEADERIMAGE_BITMAP.bmp"
   !define MUI_ABORTWARNING
   !define MUI_WELCOMEPAGE_TITLE "${SLUG} Setup"
@@ -70,6 +73,10 @@
 ;Section - Install App
 
   Section "-hidden app"
+
+    ;Show progress on taskbar
+    w7tbp::Start /NOUNLOAD
+
     SectionIn RO
     SetOutPath "$INSTDIR"
 
@@ -166,6 +173,9 @@
 ;Section - Uninstaller
 
 Section "Uninstall"
+
+  ;Show progress on taskbar
+  w7tbp::Start /NOUNLOAD
 
   ;Prompt to delete local data (default to No so reinstalling/updating preserves calibrations and profiles)
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \
